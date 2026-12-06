@@ -219,6 +219,7 @@ python -m compileall -q cortai.py cortai pipeline
 python -m ruff check --config pyproject.toml --no-cache cortai.py cortai pipeline tests
 python -m mypy cortai pipeline
 python -m mypy cortai.py
+node --test tests/panel-ui.test.cjs
 ```
 
 ## Senha e acesso pela rede (opcional)
@@ -231,8 +232,8 @@ python cortai.py passwd                  # define a senha do painel
 python cortai.py serve --host 0.0.0.0    # expoe na rede local
 ```
 
-Sem senha configurada, o painel **gera uma automaticamente** e imprime no console na
-primeira vez que sobe exposto. Anote: não aparece de novo.
+Para expor o painel, defina a senha com `passwd` ou configure `PANEL_PASSWORD` no
+ambiente antes de iniciar.
 
 A sessão é um cookie `HttpOnly; SameSite=Strict`, assinado com HMAC, válido por 12h.
 Senha com PBKDF2 (200k iterações). Cinco tentativas erradas bloqueiam o IP por 5 min.

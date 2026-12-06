@@ -109,6 +109,7 @@ def test_worker_restarts_only_after_capture_stalls(
     row = db.conn().execute("SELECT * FROM streams WHERE id=?", (stream_id,)).fetchone()
     stop = Mock(spec=Event)
     stop.wait.return_value = False
+    stop.is_set.return_value = False
     instance = worker.StreamWorker(
         row, cfg, db, None, None, stop, source_override="demo.mp4"
     )
@@ -132,3 +133,30 @@ def test_worker_restarts_only_after_capture_stalls(
     instance._ensure_capture()
     terminate.assert_called_once_with(old_process)
     start.assert_called_once()
+
+
+def test_jev_can_reject_candidate_without_copy_provider(cycle, monkeypatch):
+    kwargs, rendered = cycle
+    kwargs["cfg"]["classify"]["mode"] = "jev"
+    monkeypatch.setattr(worker.classify_mod.jev, "ready", lambda: True)
+    monkeypatch.setattr(worker.classify_mod, "extract_frames", Mock(return_value=["fixture"]))
+    decide = Mock(return_value={"answers": {"viral": {"score": 1}, "evento": {"noul": 0.1}}})
+    monkeypatch.setattr(worker.classify_mod.jev, "decide", decide)
+    # The audio-only heuristic would accept the 4 z peak. Jev rejects it with 2.5/10.
+    assert worker.process_cycle(**kwargs) == []
+    decide.assert_called_once()
+    rendered.assert_not_called()
+
+
+def test_worker_stops_before_render_if_cancelled_during_classification(cycle, monkeypatch):
+    kwargs, rendered = cycle
+    stop = Event()
+    heuristic = worker.classify_mod.heuristic
+
+    def cancelled(*args):
+        stop.set()
+        return heuristic(*args)
+
+    monkeypatch.setattr(worker.classify_mod, "heuristic", cancelled)
+    assert worker.process_cycle(**kwargs, stop=stop) == []
+    rendered.assert_not_called()

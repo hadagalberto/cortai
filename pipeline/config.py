@@ -177,6 +177,8 @@ def _apply_env(data: dict[str, Any]) -> dict[str, Any]:
 
 
 class Config:
+    path: Path | None = None
+
     def __init__(self, data: dict[str, Any]):
         self.data = data
         self.work_dir = (ROOT / data["work_dir"]).resolve()
@@ -189,7 +191,14 @@ class Config:
         return self.data[key]
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "Config":
+    def load(cls, path: Path | None = None, *, apply_env: bool = True) -> "Config":
         p = path or (ROOT / "config.json")
         data = load_json(p, {}) or {}
-        return cls(_apply_env(_deep_merge(DEFAULTS, data)))
+        config = cls.from_file_data(data, apply_env=apply_env)
+        config.path = p.resolve()
+        return config
+
+    @classmethod
+    def from_file_data(cls, data: dict[str, Any], *, apply_env: bool = True) -> "Config":
+        merged = _deep_merge(DEFAULTS, data)
+        return cls(_apply_env(merged) if apply_env else merged)

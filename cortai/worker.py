@@ -16,7 +16,7 @@ from pipeline import moments as moments_mod
 from pipeline.ingest import probe_duration
 from pipeline.render import make_thumb, render_clip
 from pipeline.render import probe_size
-from pipeline.util import log, save_json
+from pipeline.util import confined_path, log, save_json
 
 from . import classify as classify_mod
 from . import costs
@@ -34,6 +34,7 @@ from .facecam import FacecamCache, detect_in_range
 from .facecam import confirm as confirm_face
 from .llm import LLMRouter
 from .ring import RingBuffer
+from .streams import stream_work
 from .twitch_irc import TwitchIRC, channel_from_url
 
 
@@ -89,6 +90,7 @@ def process_cycle(
     face: dict[str, Any] | None = None,
     face_cache: Any | None = None,
     template: str | None = None,
+    stop: threading.Event | None = None,
 ) -> list[dict[str, Any]]:
     live_cfg = cfg["live"]
     moments_cfg = dict(cfg["moments"])
@@ -151,6 +153,8 @@ def process_cycle(
 
     results: list[dict[str, Any]] = []
     for cand in sorted(ready, key=lambda c: c["peak_s"]):
+        if stop is not None and stop.is_set():
+            break
         peak_s = float(cand["peak_s"])
         peak_wall = win_start_wall + peak_s
 
@@ -204,8 +208,13 @@ def process_cycle(
             transcript = _shift(transcript_stub, 0.0)
 
         # --- frames para o LLM "olhar" o momento ---
+        can_judge = (
+            str(cls_cfg.get("mode")) in ("cascade", "jev")
+            and (cls_cfg.get("jev") or {}).get("enabled")
+            and classify_mod.jev.ready()
+        )
         frames: list[str] = []
-        want_frames = router is not None or str(cls_cfg.get("mode")) in ("cascade", "jev")
+        want_frames = router or can_judge
         if want_frames:
             frames = classify_mod.extract_frames(
                 window,
@@ -226,7 +235,7 @@ def process_cycle(
             chat_peak=float(np.argmax(chat_snapshot["rate"])) if chat_snapshot else 0.0,
             has_facecam=bool(face),
             gate_cfg=cls_cfg,
-        ) if router else classify_mod.heuristic(signals, peak_s - ctx_start)
+        ) if router or can_judge else classify_mod.heuristic(signals, peak_s - ctx_start)
 
         score = float(verdict.get("score") or 0.0)
         if db is not None and verdict.get("_gate"):
@@ -292,6 +301,10 @@ def process_cycle(
         stamp = time.strftime("%H%M%S", time.localtime(peak_wall))
         out_path = folder / f"{slug}_{stamp}_{int(score * 10):03d}.mp4"
 
+        if stop is not None and stop.is_set():
+            break
+        if not confined_path(out_v, out_path):
+            raise ValueError("caminho de clipe invalido")
         try:
             focus = None
             if str(render_cfg.get("mode")) == "crop":
@@ -419,7 +432,10 @@ class StreamWorker(threading.Thread):
         self.stop = stop
         self.source_override = source_override
         self.slug = row["slug"]
-        self.work = cfg.work_dir / self.slug
+        work = stream_work(cfg.work_dir, self.slug)
+        if work is None:
+            raise ValueError("slug invalido")
+        self.work = work
         self.ring = RingBuffer(
             self.work / "ring",
             keep_seconds=int(cfg["live"]["buffer_seconds"]),
@@ -453,11 +469,12 @@ class StreamWorker(threading.Thread):
             try:
                 url = resolve_stream_url(self.row["url"], self.cfg["live"]["quality"])
             except Exception as exc:
-                _log(self.db, self.slug, "error", f"resolve falhou: {exc}")
-                log(f"[{self.slug}] resolve falhou: {exc}")
+                _log(self.db, self.slug, "error", f"resolve falhou: {type(exc).__name__}")
                 self.stop.wait(min(60.0, self._backoff * 2))
                 self._backoff = min(60.0, self._backoff * 1.7)
                 return
+        if self.stop.is_set():
+            return
         try:
             cmd = build_capture_cmd(
                 self.ring, url=url, source=self.source_override
@@ -487,7 +504,7 @@ class StreamWorker(threading.Thread):
         try:
             from pipeline.config import Config
 
-            self.cfg = Config.load()
+            self.cfg = Config.load(getattr(self.cfg, "path", None))
             self.template = self._row_template()
         except Exception as exc:
             log(f"[{self.slug}] recarga de config falhou: {exc}")
@@ -510,6 +527,8 @@ class StreamWorker(threading.Thread):
             try:
                 self._refresh()
                 self._ensure_capture()
+                if self.stop.is_set():
+                    break
                 removed = self.ring.gc()
                 if removed:
                     log(f"[{self.slug}] ring: -{removed} segmentos")
@@ -540,6 +559,7 @@ class StreamWorker(threading.Thread):
                     recent=self.recent,
                     face_cache=self.face_cache,
                     template=self.template,
+                    stop=self.stop,
                 )
             except Exception as exc:
                 _log(self.db, self.slug, "error", f"cycle falhou: {exc}")

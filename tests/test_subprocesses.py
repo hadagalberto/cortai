@@ -1,11 +1,13 @@
 import subprocess
 import sys
+from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
 
 from cortai import capture, classify
-from pipeline.util import run
+from cortai.ring import RingBuffer
+from pipeline.util import run, write_concat_list
 
 
 def test_media_command_retains_a_bounded_stdout_and_stderr_tail(capsys):
@@ -67,3 +69,78 @@ def test_capture_log_discards_old_output_before_appending_new_warnings(tmp_path)
     # An already full log gives way to the new warning without growing on disk.
     capture._write_capture_log(messages.open("rb"), path)
     assert path.read_bytes() == b"a recent warning\n"
+
+
+def test_capture_restricts_network_schemes_and_ffmpeg_nested_protocols(tmp_path, monkeypatch):
+    ring = RingBuffer(tmp_path / "ring")
+    monkeypatch.setattr(capture, "find_exe", lambda name: "fixture-ffmpeg")
+    monkeypatch.setattr(capture, "streamlink_cmd", lambda: ["fixture-streamlink"])
+    resolve = Mock(return_value=subprocess.CompletedProcess([], 0, "file:///synthetic.ts\n", ""))
+    monkeypatch.setattr(capture, "run_bounded", resolve)
+    valid = "https://live.example.invalid/master.m3u8"
+    with pytest.raises(ValueError, match="url invalida"):
+        capture.resolve_stream_url(valid)
+    # Option arguments after -- are operands. FFmpeg permits only network/media protocols here.
+    assert resolve.call_args.args[0][-3:] == ["--", valid, "best"]
+    cmd = capture.build_capture_cmd(ring, url=valid)
+    assert cmd[cmd.index("-i") + 1] == valid
+    assert set(cmd[cmd.index("-protocol_whitelist") + 1].split(",")) == {
+        "http", "https", "httpproxy", "tcp", "tls", "crypto",
+    }
+    with pytest.raises(ValueError, match="cabecalho"):
+        capture.build_capture_cmd(ring, url=valid, headers={"X-Test": "two\r\nlines"})
+
+
+def test_capture_falls_back_to_yt_dlp_after_streamlink_times_out(monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(capture, "streamlink_cmd", lambda: ["fixture-streamlink"])
+    monkeypatch.setattr(capture, "run_bounded", Mock(side_effect=subprocess.TimeoutExpired([], 90)))
+    stream = "https://live.example.invalid/feed.m3u8"
+    extract = Mock(return_value={"_type": "playlist", "entries": [None, {"url": stream}]})
+    monkeypatch.setattr("yt_dlp.YoutubeDL", Mock(return_value=nullcontext(Mock(extract_info=extract))))
+    url = "https://live.example.invalid/demo"
+    assert capture.resolve_stream_url(url) == stream
+    extract.assert_called_once_with(url, download=False)
+
+
+def test_concat_list_handles_an_apostrophe_in_the_media_directory(tmp_path):
+    directory = tmp_path / "Director's media"
+    directory.mkdir()
+    segment = directory / "seg_00000001.ts"
+    segment.write_bytes(b"synthetic segment")
+    listing = tmp_path / "segments.txt"
+    write_concat_list(listing, [segment])
+    # FFmpeg documents closing the quote, escaping the apostrophe, and reopening it.
+    # https://ffmpeg.org/ffmpeg-utils.html#Quoting-and-escaping
+    assert listing.read_text(encoding="utf-8") == (
+        f"file '{tmp_path.resolve().as_posix()}/Director'\\''s media/seg_00000001.ts'\n"
+    )
+
+
+def test_capture_log_redacts_urls_and_discards_oversized_lines(tmp_path):
+    token = "fixture-signed-" + "0" * 24
+    url = "https://example.invalid/test?token=" + token
+    raw = (
+        f"Opening '{url}'\n".encode()
+        + b"x" * (16 * 1024) + token.encode() + b"\n"
+        + b"next warning\n"
+    )
+    log_file = tmp_path / "capture.log"
+    capture._write_capture_log(BytesIO(raw), log_file)
+    assert log_file.read_bytes() == b"Opening '[url]'\n[capture line omitted]\nnext warning\n"
+
+
+def test_media_command_uses_no_window_flag_when_available(monkeypatch):
+    from pipeline.util import run_bounded
+
+    process = Mock(stdout=BytesIO(b"fixture"), stderr=BytesIO())
+    process.wait.return_value = 0
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    result = run_bounded(["fixture"], timeout=5)
+    # Windows CREATE_NO_WINDOW is 0x08000000 in the subprocess documentation.
+    # https://docs.python.org/3/library/subprocess.html#subprocess.CREATE_NO_WINDOW
+    assert popen.call_args.kwargs["creationflags"] == 0x08000000
+    assert result.stdout == "fixture"

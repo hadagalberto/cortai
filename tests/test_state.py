@@ -1,7 +1,11 @@
 import json
 import os
+import sqlite3
+from pathlib import Path
 
-from cortai import maintenance
+import pytest
+
+from cortai import maintenance, streams
 from cortai.db import DB
 from cortai.ring import RingBuffer
 
@@ -73,6 +77,9 @@ def test_ring_retains_newest_segments_and_resets_only_capture_artifacts(tmp_path
 
     # Retain three segments of data plus four of headroom, in sequence order.
     assert ring.gc() == 3
+    command = ring.sink_args()
+    # Limit the capture index to the same three segments plus four of headroom.
+    assert command[command.index("-segment_list_size") + 1] == "7"
     assert ring.buffer_seconds() == 28
     assert ring.window_files(8) == segments[-4:]
     assert ring.reset() == 7
@@ -133,3 +140,101 @@ def test_purge_honors_unpublished_retention_when_shorter_than_published(
     assert maintenance.purge(cfg, db)["clips_removed"] == 1
     assert not path.exists()
     assert db.clip(clip)["status"] == "purged"
+
+
+def test_stream_removal_rolls_back_with_queue_and_clips_intact(db, stream_id):
+    clip = db.add_clip(stream_id)
+    job = db.enqueue_publish(clip)
+    db.conn().execute(
+        "CREATE TRIGGER keep_stream BEFORE DELETE ON streams"
+        " BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic failure"):
+        db.remove_stream("demo")
+    # The entire removal is one transaction, including the queue row deleted first.
+    assert db.clip(clip) is not None
+    assert db.due_publish_jobs()[0]["id"] == job
+    assert db.streams()[0]["slug"] == "demo"
+
+
+def test_removed_stream_cannot_receive_late_clip(db, stream_id):
+    assert db.remove_stream("demo")["ok"] is True
+    # A delayed worker cannot create a clip whose stream row no longer exists.
+    with pytest.raises(sqlite3.IntegrityError):
+        db.add_clip(stream_id)
+    assert db.clips() == []
+
+
+@pytest.mark.parametrize("slug", ["..", ".", "../outside", "folder\\nested", "NUL.txt", "stream."])
+def test_stream_creation_rejects_unsafe_filesystem_names(db, slug):
+    with pytest.raises(ValueError, match="slug"):
+        db.add_stream(slug, "https://fixture.invalid/channel", "other")
+    assert db.streams(None) == []
+
+
+def test_stream_removal_confines_legacy_files_and_work_directory(cfg, db, tmp_path):
+    # Pre-existing databases may contain slugs and paths created before validation.
+    db.conn().execute(
+        "INSERT INTO streams (slug,url,platform,created_at) VALUES (?,?,?,?)",
+        ("..", "https://fixture.invalid/old", "other", 0),
+    )
+    sid = db.streams()[0]["id"]
+    outside = tmp_path / "keep.mp4"
+    outside.write_bytes(b"outside")
+    cfg.out_dir.mkdir()
+    clip = cfg.out_dir / "clip.mp4"
+    clip.write_bytes(b"clip")
+    db.add_clip(sid, path=str(outside))
+    db.add_clip(sid, path=str(clip))
+    result = streams.remove(db, cfg, "..")
+    # Delete the legacy rows and only the media contained by out_dir.
+    assert result["clips"] == 2 and result["files"] == 1
+    assert outside.read_bytes() == b"outside"
+    assert not clip.exists()
+    assert db.streams(None) == []
+
+
+def test_purge_preserves_external_paths_and_retries_failed_unlink(cfg, db, stream_id, clock, monkeypatch, tmp_path):
+    monkeypatch.setattr(maintenance, "time", clock)
+    created = clock.now - 40 * 86400
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"outside")
+    cfg.out_dir.mkdir()
+    locked = cfg.out_dir / "locked.mp4"
+    locked.write_bytes(b"locked")
+    external_id = db.add_clip(stream_id, path=str(outside), created_at=created,
+                              status="published", published={"state": "done"})
+    clip_id = db.add_clip(stream_id, path=str(locked), created_at=created,
+                         status="published", published={"state": "done"})
+    unlink = Path.unlink
+
+    def fail_locked(path, *args, **kwargs):
+        if path == locked:
+            raise PermissionError("synthetic file lock")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_locked)
+        report = maintenance.purge(cfg, db)
+    assert report["clips_removed"] == report["bytes_freed"] == 0
+    assert db.clip(clip_id)["status"] == "published"
+    assert maintenance.purge(cfg, db)["bytes_freed"] == 6
+    assert db.clip(clip_id)["status"] == "purged"
+    assert db.clip(external_id)["status"] == "published"
+    assert outside.read_bytes() == b"outside"
+
+
+def test_purge_checks_clip_references_past_first_page(cfg, db, stream_id, clock, monkeypatch):
+    monkeypatch.setattr(maintenance, "time", clock)
+    cfg.out_dir.mkdir()
+    protected = cfg.out_dir / "protected.mp4"
+    protected.write_bytes(b"unpublished")
+    age = clock.now - 40 * 86400
+    os.utime(protected, (age, age))
+    db.add_clip(stream_id, path=str(protected), created_at=age)
+    # A synthetic page cap makes the same omission observable with two rows.
+    original = db.clips
+    monkeypatch.setattr(db, "clips", lambda **kwargs: original(limit=1))
+    db.add_clip(stream_id, created_at=clock.now)
+    assert maintenance.purge(cfg, db)["orphans_removed"] == 0
+    assert protected.read_bytes() == b"unpublished"

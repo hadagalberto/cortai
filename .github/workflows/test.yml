@@ -37,3 +37,5 @@ jobs:
         run: python -m mypy cortai.py
       - name: Run tests
         run: python -m pytest -q
+      - name: Test panel JavaScript
+        run: node --test tests/panel-ui.test.cjs

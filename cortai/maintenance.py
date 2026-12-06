@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from pipeline.util import log
+from pipeline.util import confined_path, log
 
 from .db import DB
 
@@ -65,12 +65,17 @@ def purge(cfg: Any, db: DB, dry_run: bool = False) -> dict[str, Any]:
     }
 
     known: set[str] = set()
-    for row in db.clips(limit=100000):
+    rows = db.conn().execute("SELECT id, path, published, created_at FROM clips")
+    for row in rows:
         path = Path(row["path"]) if row["path"] else None
-        if not path:
+        if not path or not path.name:
             continue
         sidecars = tuple(path.with_suffix(ext) for ext in (".jpg", ".json", ".txt", ".ass"))
-        known.update(str(file.resolve()) for file in (path, *sidecars))
+        files = [
+            (file, resolved) for file in (path, *sidecars)
+            if (resolved := confined_path(out_dir, file)) is not None
+        ]
+        known.update(str(resolved) for _, resolved in files)
 
         state = _published_state(row["published"])
         age = _age_days(row["created_at"])
@@ -82,41 +87,47 @@ def purge(cfg: Any, db: DB, dry_run: bool = False) -> dict[str, Any]:
                 report["clips_kept_unpublished"] += 1
             continue
 
-        if not path.exists():
+        if not files or not any(file.is_file() for file, _ in files):
             continue
 
-        report["clips_removed"] += 1
-        report["bytes_freed"] += _size(path)
-        for extra in sidecars:
-            report["bytes_freed"] += _size(extra)
-            if not dry_run and extra.exists():
-                try:
-                    extra.unlink()
-                except OSError:
-                    pass
-        if not dry_run:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            db.update_clip(row["id"], status="purged")
-
-    # arquivos em out/ que nao pertencem a nenhum registro
-    if out_dir.exists():
-        for file in out_dir.rglob("*"):
-            if not file.is_file() or str(file.resolve()) in known:
+        complete = True
+        for file, _ in files:
+            if not file.is_file():
                 continue
-            if file.suffix not in (".mp4", ".jpg", ".json", ".txt", ".ass"):
-                continue
-            if _age_days(file.stat().st_mtime) < max(clip_days, 1):
-                continue
-            report["orphans_removed"] += 1
-            report["bytes_freed"] += _size(file)
+            size = _size(file)
             if not dry_run:
                 try:
                     file.unlink()
                 except OSError:
-                    pass
+                    complete = False
+                    continue
+            report["bytes_freed"] += size
+        if complete:
+            report["clips_removed"] += 1
+            if not dry_run:
+                db.update_clip(row["id"], status="purged")
+
+    # arquivos em out/ que nao pertencem a nenhum registro
+    if out_dir.exists():
+        for file in out_dir.rglob("*"):
+            resolved = confined_path(out_dir, file)
+            if not resolved or not file.is_file() or str(resolved) in known:
+                continue
+            if file.suffix not in (".mp4", ".jpg", ".json", ".txt", ".ass"):
+                continue
+            try:
+                stat = file.stat()
+            except OSError:
+                continue
+            if _age_days(stat.st_mtime) < max(clip_days, 1):
+                continue
+            if not dry_run:
+                try:
+                    file.unlink()
+                except OSError:
+                    continue
+            report["orphans_removed"] += 1
+            report["bytes_freed"] += stat.st_size
 
     if db_days > 0:
         cutoff = time.time() - db_days * DAY

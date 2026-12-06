@@ -194,3 +194,53 @@ def test_ass_karaoke_changes_the_highlight_at_each_word_boundary():
     ]
     assert r"&}um{\c" in rows[0][-1]
     assert r"&}dois{\c" in rows[1][-1]
+
+
+def test_ass_uses_valid_second_at_rounding_boundary():
+    # 59.999 seconds rounds to 6000 centiseconds, i.e. minute 01, second 00.
+    assert render._ass_time(59.999) == "0:01:00.00"
+    assert render._ass_time(3599.999) == "1:00:00.00"
+
+
+def test_ass_omits_words_ending_before_clip_and_escapes_style_fields():
+    style_field = "Synthetic, Font\r\nMarker"
+    words = [
+        {"word": "before", "start": -1, "end": 0},
+        {"word": "inside", "start": 0, "end": 1},
+    ]
+    cfg = {"width": 1080, "height": 1920, "font": style_field, "karaoke_accent": "invalid}"}
+    ass = render.build_ass({"segments": [{"words": words}]}, "", 2, cfg)
+    # ASS styles are comma-separated rows. Pre-clip words end at the exclusive clip start.
+    assert "\nMarker" not in ass
+    assert "before" not in ass and "invalid}" not in ass
+    (row,) = dialogue(ass)
+    assert row[1:4] == ["0:00:00.00", "0:00:01.00", "Karaoke"]
+    assert r"\c&H0000FFFF&}inside" in row[-1]
+
+
+@pytest.mark.parametrize("bad_start", [float("nan"), float("inf"), "broken"])
+def test_choose_bounds_uses_fallback_and_keeps_speech_snap_inside_media(bad_start):
+    bounds = choose_bounds(
+        {"start_s": bad_start, "end_s": 9},
+        {"segments": [{"start": -1, "end": 20}]},
+        4, 12, 4, 12, 4, 8,
+    )
+    # Peak ± context yields the full available span. ASR times cannot expand it.
+    assert bounds == {"start": 0, "end": 12}
+
+
+def test_crop_scales_narrow_sources_to_cover_output_frame():
+    # Scaling 540×1920 to height 1920 leaves width 540, below the requested 1080.
+    # FFmpeg's increase option scales to cover both target dimensions before crop.
+    # https://ffmpeg.org/ffmpeg-filters.html#scale
+    graph = render._game_chain({"width": 1080, "height": 1920, "mode": "crop"})
+    assert "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2" in graph
+    assert "crop=1080:1920:(iw-1080)*0.5:(ih-1920)/2" in graph
+
+
+def test_ass_filter_path_escapes_apostrophes_at_both_ffmpeg_levels(tmp_path):
+    path = tmp_path / "Owner's media" / "clip.ass"
+    prefix = tmp_path.resolve().as_posix().replace(":", r"\:")
+    # The option value escapes quote/colon, then the graph quotes that value.
+    # https://ffmpeg.org/ffmpeg-filters.html#Notes-on-filtergraph-escaping
+    assert render._escape_filter_path(path) == "'" + prefix + r"/Owner\'\''s media/clip.ass" + "'"

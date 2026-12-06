@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 from pathlib import Path
 from typing import Any
 
@@ -57,11 +58,11 @@ Responda SOMENTE JSON valido:
   "why": "1 frase justificando"
 }"""
 
-FALLBACK = {
+FALLBACK: dict[str, Any] = {
     "score": 0.0,
     "keep": False,
-    "start_s": 0.0,
-    "end_s": 30.0,
+    "start_s": None,
+    "end_s": None,
     "layout": "game",
     "title": "",
     "hook": "",
@@ -215,8 +216,11 @@ def _jev_gate(
         return None
 
     raw = float(viral.get("score") or 0.0)
-    score = round(raw / 4.0 * 10.0, 1)
     evento = float((answers.get("evento") or {}).get("noul") or 0.0)
+    cost = float((res.get("usage") or {}).get("cost") or 0.0)
+    if not (0 <= raw <= 4 and 0 <= evento <= 1 and 0 <= cost < math.inf):
+        return None
+    score = round(raw / 4.0 * 10.0, 1)
     layout = str((answers.get("layout") or {}).get("choice") or "game")
     if not has_facecam or layout not in ("pip", "face", "game"):
         layout = "game"
@@ -233,7 +237,7 @@ def _jev_gate(
         "why": f"jev: viral {score:.1f}/10, evento {evento:.2f}",
         "_gate": {
             "model": res.get("model"),
-            "cost": float((res.get("usage") or {}).get("cost") or 0.0),
+            "cost": cost,
             "ms": res.get("ms"),
             "tokens": int((res.get("usage") or {}).get("input_tokens") or 0),
         },
@@ -241,7 +245,7 @@ def _jev_gate(
 
 
 def classify(
-    router: LLMRouter,
+    router: LLMRouter | None,
     transcript: dict[str, Any] | None,
     signals: dict[str, float],
     peak_rel: float,
@@ -258,9 +262,10 @@ def classify(
     gate: dict[str, Any] | None = None
 
     if mode in ("cascade", "jev") and jev_cfg.get("enabled") and jev.ready():
-        gate = _jev_gate(
-            transcript, signals, duration, frames, has_facecam, jev_cfg
-        )
+        try:
+            gate = _jev_gate(transcript, signals, duration, frames, has_facecam, jev_cfg)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
+            gate = None
         if gate is not None and mode == "jev":
             return {**FALLBACK, **gate, "title": "", "hook": "", "caption": "",
                     "hashtags": [], "judge": "jev"}
@@ -270,7 +275,7 @@ def classify(
                     "hashtags": [], "judge": "jev", "_usage": None}
 
     if not router:
-        return {**FALLBACK, **(gate or {})}
+        return {**FALLBACK, **gate} if gate else heuristic(signals, peak_rel)
 
     user_text = _user_prompt(transcript, signals, peak_rel, duration, chat_peak)
     if has_facecam:
@@ -293,6 +298,17 @@ def classify(
 
     merged = dict(FALLBACK)
     merged.update({k: v for k, v in verdict.items() if not k.startswith("_")})
+    try:
+        if isinstance(merged["score"], bool):
+            raise ValueError("score invalido")
+        score = float(merged["score"])
+    except (OverflowError, TypeError, ValueError):
+        score = -1.0
+    merged["score"] = score if 0 <= score <= 10 else 0.0
+    merged["keep"] = merged["keep"] is True and 0 <= score <= 10
+    for key in ("title", "hook", "caption", "why"):
+        if not isinstance(merged[key], str):
+            merged[key] = ""
     merged["_provider"] = verdict.get("_provider")
     merged["_model"] = verdict.get("_model")
     merged["_usage"] = verdict.get("_usage")
@@ -300,9 +316,12 @@ def classify(
     if gate:
         merged["_gate"] = gate.get("_gate")
         merged["gate_score"] = gate.get("score")
-    merged.setdefault("hashtags", [])
     if isinstance(merged["hashtags"], str):
         merged["hashtags"] = [h for h in merged["hashtags"].split() if h.startswith("#")]
+    if isinstance(merged["hashtags"], list):
+        merged["hashtags"] = [h for h in merged["hashtags"] if isinstance(h, str)]
+    else:
+        merged["hashtags"] = []
     if not has_facecam or merged.get("layout") not in ("face", "pip", "game"):
         merged["layout"] = "game"
     return merged
@@ -339,21 +358,24 @@ def choose_bounds(
     fallback_post: float = 20.0,
 ) -> dict[str, float]:
     """Converte start_s/end_s do modelo em limites reais do corte."""
-    raw_start = verdict.get("start_s")
-    raw_end = verdict.get("end_s")
-    if raw_start is None or raw_end is None:
+    try:
+        raw_start, raw_end = verdict.get("start_s"), verdict.get("end_s")
+        if raw_start is None or raw_end is None:
+            raise ValueError("limites ausentes")
+        start, end = float(raw_start), float(raw_end)
+        if not math.isfinite(start) or not math.isfinite(end) or start >= end:
+            raise ValueError("limites invalidos")
+    except (OverflowError, TypeError, ValueError):
         start = max(0.0, peak_rel - fallback_pre)
         end = min(ctx_len, peak_rel + fallback_post)
-    else:
-        start, end = float(raw_start), float(raw_end)
 
     start = max(0.0, min(start, ctx_len - 1.0))
     end = max(start + 1.0, min(end, ctx_len))
 
     segs = (transcript or {}).get("segments") or []
     if segs:
-        start = _snap_back(start, [s["start"] for s in segs])
-        end = _snap_forward(end, [s["end"] for s in segs])
+        start = max(0.0, min(ctx_len - 1, _snap_back(start, [s["start"] for s in segs])))
+        end = max(start + 1, min(ctx_len, _snap_forward(end, [s["end"] for s in segs])))
 
     if end - start < min_s:
         missing = min_s - (end - start)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from pipeline.util import replace_text
+
 DEFAULT_TEMPLATE = "default"
 
 
@@ -46,7 +48,7 @@ def save(cfg_path, cfg: dict[str, Any], template: str, body: dict[str, Any]) -> 
         if section in body and isinstance(body[section], dict):
             current[section] = _merge(current.get(section) or {}, body[section])
     templates[template] = current
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    replace_text(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2), bind_mount=True)
 
 
 def delete(cfg: dict[str, Any], template: str) -> bool:

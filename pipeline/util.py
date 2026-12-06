@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Sequence
@@ -17,6 +19,15 @@ COMMAND_OUTPUT_LIMIT = 64 * 1024
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def confined_path(root: Path, path: Path) -> Path | None:
+    """Resolve a path strictly below a configured directory, including symlinks."""
+    try:
+        root, path = root.resolve(), path.resolve()
+        return path if path != root and path.is_relative_to(root) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -70,6 +81,7 @@ def run_bounded(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedPr
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert proc.stdout is not None and proc.stderr is not None
     stdout, stderr = bytearray(), bytearray()
@@ -122,6 +134,37 @@ def save_json(path: Path, data: Any) -> None:
     path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+
+def write_concat_list(destination: Path, files: Sequence[Path]) -> None:
+    entries = []
+    for file in files:
+        path = file.resolve().as_posix()
+        if "\r" in path or "\n" in path:
+            raise ValueError("caminho invalido para concat")
+        entries.append("file '" + path.replace("'", r"'\''") + "'\n")
+    destination.write_text("".join(entries), encoding="utf-8")
+
+
+def replace_text(path: Path, text: str, *, bind_mount: bool = False) -> None:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+        prefix=f".{path.name}.", delete=False,
+    ) as output:
+        temp = Path(output.name)
+        try:
+            output.write(text)
+            output.close()
+            try:
+                temp.replace(path)
+            except OSError as exc:
+                if not bind_mount or exc.errno != errno.EBUSY:
+                    raise
+                # A single-file bind mount cannot be replaced by rename.
+                path.write_text(text, encoding="utf-8", newline="\n")
+        finally:
+            output.close()
+            temp.unlink(missing_ok=True)
 
 
 def hhmmss(seconds: float) -> str:

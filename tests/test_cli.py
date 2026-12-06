@@ -1,10 +1,40 @@
 import json
 import runpy
+import argparse
 from contextlib import ExitStack, closing
 from pathlib import Path
+from unittest.mock import Mock
 
 from cortai.db import DB
 from pipeline import util
+
+
+def test_public_panel_requires_configured_password(cfg, monkeypatch, capsys):
+    source = Path(__file__).resolve().parents[1] / "cortai.py"
+    serve = Mock()
+    monkeypatch.setattr("cortai.server.serve", serve)
+    cmd_serve = runpy.run_path(str(source))["cmd_serve"]
+    args = argparse.Namespace(host="0.0.0.0", no_browser=True, secure_cookie=False, port=8787)
+    assert cmd_serve(cfg, args) == 1
+    assert "PANEL_PASSWORD" in capsys.readouterr().out
+    assert not (cfg.work_dir / "panel_auth.json").exists()
+    serve.assert_not_called()
+
+
+def test_cli_publish_reports_pending_or_failed_without_success(cfg, capsys, monkeypatch):
+    source = Path(__file__).resolve().parents[1] / "cortai.py"
+    cmd_publish = runpy.run_path(str(source))["cmd_publish"]
+    monkeypatch.setitem(cmd_publish.__globals__, "db_for", Mock())
+    args = argparse.Namespace(clip=1, privacy=None)
+    publish = Mock(side_effect=[
+        {"state": "queued", "error": "synthetic quota delay"},
+        {"state": "done", "url": "https://example.invalid/video"},
+    ])
+    monkeypatch.setattr("cortai.publish.publish_clip", publish)
+    assert cmd_publish(cfg, args) == 1
+    assert capsys.readouterr().out.strip() == "synthetic quota delay"
+    assert cmd_publish(cfg, args) == 0
+    assert "https://example.invalid/video" in capsys.readouterr().out
 
 
 def test_cli_add_and_stop_use_the_configured_database(

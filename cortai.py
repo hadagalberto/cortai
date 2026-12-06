@@ -62,10 +62,16 @@ def make_slug(url: str, platform: str) -> str:
 
 
 def cmd_add(cfg: Config, args: argparse.Namespace) -> int:
+    from cortai.streams import add
+
     db = db_for(cfg)
     platform = args.platform or detect_platform(args.url)
     slug = args.slug or make_slug(args.url, platform)
-    sid = db.add_stream(slug, args.url, platform, args.title or "")
+    try:
+        slug, sid = add(db, args.url, platform, args.title or "", slug)
+    except ValueError as exc:
+        print(f"erro: {exc}")
+        return 1
     print(f"live cadastrada: {slug} (id {sid}, {platform})")
     return 0
 
@@ -322,18 +328,8 @@ def cmd_serve(cfg: Config, args: argparse.Namespace) -> int:
 
     public = args.host not in ("127.0.0.1", "localhost", "::1")
     if public and not auth.enabled:
-        import secrets as _secrets
-
-        generated = _secrets.token_urlsafe(12)
-        auth.set_password(generated)
-        bar = "=" * 62
-        print(bar)
-        print("  senha do painel gerada automaticamente")
-        print(f"  SENHA: {generated}")
-        print("  anote agora — ela nao aparece de novo")
-        print("  troque depois com:  python cortai.py passwd")
-        print(bar)
-        print("", flush=True)
+        print("defina PANEL_PASSWORD ou rode 'python cortai.py passwd' antes de expor o painel")
+        return 1
 
     if public and not args.secure_cookie:
         print("aviso: sem TLS, a senha trafega em texto claro na rede.")
@@ -423,8 +419,11 @@ def cmd_publish(cfg: Config, args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"erro: {exc}")
         return 1
-    print(f"publicado: {state.get('url')}")
-    return 0
+    if state.get("state") == "done" and state.get("url"):
+        print(f"publicado: {state['url']}")
+        return 0
+    print(state.get("error") or "clipe aguardando publicacao")
+    return 1
 
 
 def cmd_passwd(cfg: Config, args: argparse.Namespace) -> int:
@@ -449,6 +448,7 @@ def cmd_facecam(cfg: Config, args: argparse.Namespace) -> int:
     """Detecta (ou redetecta) a facecam de uma live, para conferir o enquadramento."""
     from cortai.facecam import FacecamCache, detect
     from cortai.ring import RingBuffer
+    from cortai.streams import stream_work
 
     if args.file:
         window = Path(args.file).expanduser().resolve()
@@ -459,7 +459,10 @@ def cmd_facecam(cfg: Config, args: argparse.Namespace) -> int:
         print("informe o slug da live ou use --file gravacao.mp4")
         return 1
     else:
-        work = cfg.work_dir / args.slug
+        work = stream_work(cfg.work_dir, args.slug)
+        if work is None:
+            print("slug invalido")
+            return 1
         ring = RingBuffer(work / "ring", keep_seconds=int(cfg["live"]["buffer_seconds"]))
         window = work / "facecam_probe.mp4"
         if window.exists():

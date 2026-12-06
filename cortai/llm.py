@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -99,8 +100,8 @@ class LLMRouter:
             except Exception as exc:
                 last_error = exc
                 self._down_until[prov.name] = time.time() + self.cooldown_s
-                log(f"[llm] {prov.name} falhou ({exc}) -> proximo provider")
-        raise RuntimeError(f"todos os providers falharam: {last_error}")
+                log(f"[llm] {prov.name} falhou ({type(exc).__name__}) -> proximo provider")
+        raise RuntimeError(f"todos os providers falharam: {type(last_error).__name__}") from None
 
     # -- implementacoes ------------------------------------------------
     def _call_openai(
@@ -137,19 +138,20 @@ class LLMRouter:
                     {"role": "user", "content": content},
                 ],
             },
-            timeout=prov.timeout,
+            timeout=prov.timeout, allow_redirects=False,
         )
         if resp.status_code >= 300:
-            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            raise RuntimeError(f"HTTP {resp.status_code}")
         data = resp.json()
         usage = data.get("usage") or {}
+        cost = _usage_cost(usage)
         return (
             data["choices"][0]["message"]["content"],
             {
                 "in": int(usage.get("prompt_tokens") or 0),
                 "out": int(usage.get("completion_tokens") or 0),
                 # custo real cobrado pelo provedor (imagens tem preco proprio)
-                "cost": float(usage.get("cost") or 0.0),
+                "cost": cost,
                 # BYOK: OpenRouter cobra 0, quem cobra e o provedor direto
                 "byok": bool(usage.get("is_byok")),
             },
@@ -191,10 +193,10 @@ class LLMRouter:
                 "system": system + "\nResponda somente JSON valido.",
                 "messages": [{"role": "user", "content": content}],
             },
-            timeout=prov.timeout,
+            timeout=prov.timeout, allow_redirects=False,
         )
         if resp.status_code >= 300:
-            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            raise RuntimeError(f"HTTP {resp.status_code}")
         data = resp.json()
         blocks = data.get("content") or []
         usage = data.get("usage") or {}
@@ -203,7 +205,7 @@ class LLMRouter:
             {
                 "in": int(usage.get("input_tokens") or 0),
                 "out": int(usage.get("output_tokens") or 0),
-                "cost": float((data.get("usage") or {}).get("cost") or 0.0),
+                "cost": _usage_cost(usage),
             },
         )
 
@@ -220,6 +222,13 @@ def _parse_json(raw: str) -> dict[str, Any]:
         if not m:
             raise
         return json.loads(m.group(0))
+
+
+def _usage_cost(usage: dict[str, Any]) -> float:
+    cost = float(usage.get("cost") or 0.0)
+    if not math.isfinite(cost) or cost < 0:
+        raise ValueError("custo invalido do provedor")
+    return cost
 
 
 def router_from_config(cfg: dict[str, Any]) -> LLMRouter:

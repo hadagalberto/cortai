@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -173,3 +174,141 @@ def test_manual_sync_publish_uploads_requested_clip_with_earlier_jobs_waiting(
     assert upload.call_args.kwargs["privacy"] == "unlisted"
     assert result["state"] == "done"
     assert queue_row(db, waiting)["state"] == "queued"
+
+
+def test_concurrent_enqueue_and_legacy_duplicate_only_upload_once(db, cfg, make_clip, monkeypatch):
+    clip, _ = make_clip("Concurrent")
+
+    def enqueue():
+        try:
+            return publish.enqueue(db, cfg, clip)["job"]
+        finally:
+            db.conn().close()
+            del db._local.conn
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(enqueue) for _ in range(2)]
+        jobs = [future.result(timeout=5) for future in futures]
+    # Both submissions represent the same clip and must share one durable job.
+    assert jobs == [1, 1]
+    assert db.pending_publishes() == 1
+    duplicate = db.enqueue_publish(clip)
+    upload = Mock(return_value={"id": "fixture", "url": "https://example.invalid/fixture"})
+    monkeypatch.setattr(publish.yt, "upload", upload)
+    assert len(publish.run_queue(db, cfg)) == 1
+    upload.assert_called_once()
+    assert queue_row(db, duplicate)["state"] == "done"
+    assert publish.enqueue(db, cfg, clip)["state"] == "done"
+
+
+def test_stale_queue_reader_cannot_unclaim_active_job(db, make_clip, clock):
+    clip, _ = make_clip("Race")
+    job = db.enqueue_publish(clip)
+    assert db.claim_job(job)
+    assert not db.defer_job(job, clock.now + 120)
+    assert queue_row(db, job)["state"] == "uploading"
+    duplicate = db.enqueue_publish(clip)
+    assert not db.claim_job(duplicate)
+
+
+def test_queue_serializes_uploads_and_recovers_interrupted_job(db, cfg, make_clip, monkeypatch):
+    interrupted_clip, _ = make_clip("Interrupted")
+    clip, _ = make_clip("Current")
+    interrupted = db.enqueue_publish(interrupted_clip)
+    assert db.claim_job(interrupted)
+    job = db.enqueue_publish(clip)
+
+    def upload(*args, **kwargs):
+        # A concurrent drain must not treat the live upload as an interrupted one.
+        assert publish.run_queue(db, cfg) == []
+        assert queue_row(db, job)["state"] == "uploading"
+        return {"url": "https://example.invalid/fixture"}
+
+    uploader = Mock(side_effect=upload)
+    monkeypatch.setattr(publish.yt, "upload", uploader)
+    assert publish.run_queue(db, cfg) == [
+        {"clip": clip, "ok": True, "url": "https://example.invalid/fixture"},
+    ]
+    uploader.assert_called_once()
+    assert queue_row(db, interrupted)["state"] == "failed"
+    assert queue_row(db, interrupted)["attempts"] == 0
+    state = json.loads(db.clip(interrupted_clip)["published"])
+    assert state["state"] == "error" and "confira o YouTube" in state["error"]
+
+
+@pytest.mark.parametrize(("now", "expected"), [
+    ((2026, 7, 1, 6, 59), (2026, 7, 1, 7, 0)),
+    ((2026, 12, 1, 7, 59), (2026, 12, 1, 8, 0)),
+    ((2026, 3, 8, 8, 30), (2026, 3, 9, 7, 0)),
+])
+def test_quota_reset_uses_pacific_midnight(now, expected):
+    # Google's quota calculator says midnight Pacific, which is UTC−7 during
+    # PDT and UTC−8 during PST. March 8 2026 is the US transition to daylight time.
+    # https://developers.google.com/youtube/data/determine_quota_cost
+    ts = datetime(*now, tzinfo=timezone.utc).timestamp()
+    assert publish.quota_reset_at(ts) == datetime(*expected, tzinfo=timezone.utc).timestamp()
+
+
+def test_daily_cap_uses_local_day_and_ignores_malformed_legacy_json(db, cfg, make_clip, clock, monkeypatch):
+    from datetime import timedelta
+
+    sent, _ = make_clip("Already uploaded")
+    malformed, _ = make_clip("Legacy")
+    clip, _ = make_clip("Waiting")
+    db.update_clip(sent, published={"state": "done", "at": clock.now})
+    db.update_clip(malformed, published="legacy value")
+    cfg["publish"]["max_per_day"] = 1
+    job = publish.enqueue(db, cfg, clip)["job"]
+    upload = Mock()
+    monkeypatch.setattr(publish.yt, "upload", upload)
+    assert db.last_upload_at() == clock.now
+    assert publish.run_queue(db, cfg) == []
+    upload.assert_not_called()
+    tomorrow = datetime.fromtimestamp(clock.now).date() + timedelta(days=1)
+    expected = datetime.combine(tomorrow, datetime.min.time()).timestamp()
+    assert queue_row(db, job)["next_try"] == expected
+    assert queue_row(db, job)["attempts"] == 0
+    assert publish.paused_until() == 0
+
+
+def test_background_manual_publish_bypasses_automatic_schedule_and_gap(db, cfg, make_clip, monkeypatch, clock):
+    previous, _ = make_clip("Previous")
+    db.update_clip(previous, published={"state": "done", "at": clock.now})
+    clip, _ = make_clip("Publish now")
+    cfg["publish"].update(schedule_hours=[19, 20], min_gap_minutes=90)
+    upload = Mock(return_value={"url": "https://example.invalid/manual"})
+    monkeypatch.setattr(publish.yt, "upload", upload)
+    state = publish.publish_clip(db, cfg, clip, force=True)
+    assert state["scheduled_for"] is None
+    # A later supervisor drain must honor the original manual request without a force flag.
+    assert publish.run_queue(db, cfg)[0]["ok"]
+    upload.assert_called_once()
+    assert upload.call_args.kwargs["publish_at"] is None
+
+
+def test_provider_quota_pause_survives_memory_restart(db, cfg, make_clip, clock, monkeypatch):
+    first, _ = make_clip("Limited")
+    later, _ = make_clip("Later")
+    publish.enqueue(db, cfg, first)
+    reset = clock.now + 3600
+    monkeypatch.setattr(publish, "quota_reset_at", lambda: reset)
+    upload = Mock(side_effect=RuntimeError("cota diaria do YouTube esgotada"))
+    monkeypatch.setattr(publish.yt, "upload", upload)
+    publish.run_queue(db, cfg)
+    # A new process has an empty in-memory pause and must honor persisted queue state.
+    monkeypatch.setattr(publish, "_paused_until", 0.0)
+    waiting = publish.enqueue(db, cfg, later)["job"]
+    assert publish.run_queue(db, cfg) == []
+    assert queue_row(db, waiting)["next_try"] == reset
+    upload.assert_called_once()
+
+
+def test_queued_slot_still_schedules_when_less_than_ninety_seconds_away(db, cfg, make_clip, clock, monkeypatch):
+    clip, _ = make_clip("Almost time")
+    db.enqueue_publish(clip, privacy="public", publish_at=clock.now + 60)
+    upload = Mock(return_value={"url": "https://example.invalid/future"})
+    monkeypatch.setattr(publish.yt, "upload", upload)
+    assert publish.run_queue(db, cfg)[0]["ok"]
+    assert upload.call_args.kwargs["privacy"] == "private"
+    slot = datetime.fromisoformat(upload.call_args.kwargs["publish_at"].replace("Z", "+00:00"))
+    assert slot.timestamp() == clock.now + 60

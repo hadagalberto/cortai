@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from cortai import asr, classify, llm
+from cortai import asr, classify, jev, llm, publish_youtube
 
 
 @dataclass
@@ -216,3 +216,124 @@ def test_classifier_only_requests_copy_for_a_jev_event(monkeypatch, event):
         assert result["hashtags"] == ["#demo", "#clip"]
         assert router.chat_json_with_images.call_args.args[2] == ["first", "second"]
     assert "layout" not in decide.call_args.args[1]
+
+
+def test_provider_http_errors_keep_echoed_credentials_out_of_logs(monkeypatch, tmp_path, capsys):
+    secret = "sk-" + "0" * 24
+    monkeypatch.setenv("OPENROUTER_API_KEY", secret)
+    post = Mock(return_value=Response(401, {}, "rejected credential " + secret))
+    monkeypatch.setattr(asr.requests, "post", post)
+    wav = tmp_path / "speech.wav"
+    wav.write_bytes(b"synthetic")
+    assert asr.ASR({"chain": ["openrouter"]}).transcribe(wav) is None
+    client = llm.LLMRouter([
+        llm.Provider("demo", "openai", "https://fixture.invalid/v1", "demo", "OPENROUTER_API_KEY"),
+    ])
+    with pytest.raises(RuntimeError) as error:
+        client.chat_json("system", "user")
+    assert jev.decide([], {}) is None
+    assert secret not in str(error.value) + capsys.readouterr().err
+    # A status redirect must leave these credentialed requests at their configured URLs.
+    assert all(call.kwargs["allow_redirects"] is False for call in post.call_args_list)
+
+
+def test_asr_falls_back_when_provider_reports_nonfinite_timestamps(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-primary")
+    monkeypatch.setenv("GROQ_API_KEY", "fixture-secondary")
+    wav = tmp_path / "speech.wav"
+    wav.write_bytes(b"synthetic")
+    responses = Mock(side_effect=[
+        Response(200, {"words": [{"start": 0.0, "end": float("inf"), "word": "bad"}]}),
+        Response(200, {"text": "valid"}),
+    ])
+    monkeypatch.setattr(asr.requests, "post", responses)
+    result = asr.ASR({"chain": ["openrouter", "groq"]}).transcribe(wav)
+    assert (result["backend"], result["text"]) == ("groq", "valid")
+
+
+def test_jev_malformed_success_response_falls_back_to_llm(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-only")
+    response = Mock(status_code=200)
+    response.json.side_effect = ValueError("response was not JSON")
+    monkeypatch.setattr(jev.requests, "post", Mock(return_value=response))
+    router = Mock()
+    router.chat_json.return_value = {"score": 8, "keep": True, "title": "Fallback"}
+    result = classify.classify(
+        router, None, {}, 5, 12,
+        gate_cfg={"mode": "cascade", "jev": {"enabled": True}},
+    )
+    assert (result["score"], result["keep"], result["title"]) == (8, True, "Fallback")
+
+
+def test_classifier_rejects_non_boolean_keep_and_nonfinite_score():
+    router = Mock()
+    router.chat_json.return_value = {
+        "keep": "false", "score": 9, "title": {"wrong": 1}, "hashtags": ["#valid", 12],
+    }
+    result = classify.classify(router, None, {}, 5, 12)
+    # JSON strings are distinct from booleans. Only a literal true approves a clip.
+    assert (result["keep"], result["score"], result["title"], result["hashtags"]) == (
+        False, 9, "", ["#valid"],
+    )
+    router.chat_json.return_value = {"keep": True, "score": "inf"}
+    assert classify.classify(router, None, {}, 5, 12)["keep"] is False
+
+
+@pytest.mark.parametrize("reply", [{"id": "fixture-123"}, {"id": ""}])
+def test_youtube_upload_closes_media_and_requires_video_id(tmp_path, monkeypatch, reply):
+    from contextlib import nullcontext
+
+    from googleapiclient import discovery
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"synthetic clip")
+    monkeypatch.setattr(publish_youtube, "_credentials", Mock())
+    youtube = Mock()
+    insert = youtube.videos.return_value.insert
+    insert.return_value.next_chunk.return_value = (None, reply)
+    stub_build = Mock(return_value=nullcontext(youtube))
+    monkeypatch.setattr(discovery, "build", stub_build)
+    if reply["id"]:
+        result = publish_youtube.upload(video, "Fixture")
+        assert result["url"] == "https://youtu.be/fixture-123"
+    else:
+        with pytest.raises(publish_youtube.YouTubeError, match="id de video"):
+            publish_youtube.upload(video, "Fixture")
+    media = insert.call_args.kwargs["media_body"]
+    assert media.stream().closed
+    assert media.chunksize() == 8 * 1024 * 1024
+
+
+def test_youtube_stops_incomplete_upload_at_deadline(monkeypatch):
+    # The first chunk starts before the deadline. A second one would start after it.
+    clock = Mock(side_effect=[1.0, 2.0, 901.0])
+    monkeypatch.setattr(publish_youtube, "time", Mock(monotonic=clock))
+    request = Mock()
+    request.next_chunk.return_value = (None, None)
+    with pytest.raises(publish_youtube.YouTubeError, match="tempo limite"):
+        publish_youtube._upload_chunks(request, None)
+    request.next_chunk.assert_called_once_with()
+
+
+def test_youtube_status_handling_invalid_oauth_file_shapes(tmp_path, monkeypatch):
+    client = tmp_path / "client.json"
+    token = tmp_path / "token.json"
+    monkeypatch.setattr(publish_youtube, "CLIENT_SECRET_CANDIDATES", [client])
+    monkeypatch.setattr(publish_youtube, "TOKEN_PATH", token)
+    client.write_text('["installed"]', encoding="utf-8")
+    token.write_text("null", encoding="utf-8")
+    response = publish_youtube.status()
+    assert response["can_authorize"] is False and response["ready"] is False
+
+
+def test_llm_rejects_nonfinite_usage_cost(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-primary")
+    post = Mock(return_value=Response(200, {
+        "choices": [{"message": {"content": '{"score":8}'}}],
+        "usage": {"cost": "Infinity"},
+    }))
+    monkeypatch.setattr(llm.requests, "post", post)
+    provider = llm.Provider("demo", "openai", "https://fixture.invalid/v1", "m", "OPENROUTER_API_KEY")
+    # Infinity cannot be represented in the JSON cost total returned by the dashboard.
+    with pytest.raises(RuntimeError, match="todos os providers falharam"):
+        llm.LLMRouter([provider]).chat_json("system", "user")

@@ -13,20 +13,26 @@ import ssl
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 
 from pipeline.chat import HYPE
 from pipeline.util import log
 
+from .streams import detect_platform
+
 HOST = "irc.chat.twitch.tv"
 PORT = 6697
 ANON = "justinfan12345"
+MAX_IRC_LINE = 16 * 1024
 
 
 def channel_from_url(url: str) -> str | None:
-    m = re.search(r"twitch\.tv/([A-Za-z0-9_]{2,})", url or "")
-    return m.group(1).lower() if m else None
+    if detect_platform(url) != "twitch":
+        return None
+    channel = urlsplit(url).path.strip("/")
+    return channel.lower() if re.fullmatch(r"[A-Za-z0-9_]{2,}", channel) else None
 
 
 class TwitchIRC(threading.Thread):
@@ -46,7 +52,11 @@ class TwitchIRC(threading.Thread):
     # -- rede ----------------------------------------------------------
     def _connect(self) -> None:
         raw = socket.create_connection((HOST, PORT), timeout=30)
-        self._sock = ssl.create_default_context().wrap_socket(raw, server_hostname=HOST)
+        try:
+            self._sock = ssl.create_default_context().wrap_socket(raw, server_hostname=HOST)
+        except BaseException:
+            raw.close()
+            raise
         self._sock.settimeout(60)
         self._send(f"PASS {ANON}")
         self._send(f"NICK {ANON}")
@@ -58,8 +68,14 @@ class TwitchIRC(threading.Thread):
 
     def _send(self, line: str) -> None:
         if self._sock:
+            self._sock.sendall((line + "\r\n").encode("utf-8"))
+
+    def _disconnect(self) -> None:
+        self.connected = False
+        sock, self._sock = self._sock, None
+        if sock is not None:
             try:
-                self._sock.sendall((line + "\r\n").encode("utf-8"))
+                sock.close()
             except OSError:
                 pass
 
@@ -79,19 +95,19 @@ class TwitchIRC(threading.Thread):
                     buf += chunk
                     while b"\r\n" in buf:
                         line, buf = buf.split(b"\r\n", 1)
+                        if len(line) > MAX_IRC_LINE:
+                            raise ConnectionError("linha IRC grande demais")
                         self._handle(line.decode("utf-8", "replace"))
+                    if len(buf) > MAX_IRC_LINE:
+                        raise ConnectionError("linha IRC grande demais")
             except Exception as exc:
-                self.connected = False
-                self.last_error = f"{exc.__class__.__name__}: {exc}"
-                log(f"[chat] caiu ({self.last_error}) -> retry em {backoff:.0f}s")
-                try:
-                    if self._sock:
-                        self._sock.close()
-                except OSError:
-                    pass
-                self._sock = None
-                self.stop.wait(backoff)
-                backoff = min(30.0, backoff * 1.8)
+                if not self.stop.is_set():
+                    self.last_error = f"{exc.__class__.__name__}: {exc}"
+                    log(f"[chat] caiu ({self.last_error}) -> retry em {backoff:.0f}s")
+            finally:
+                self._disconnect()
+            self.stop.wait(backoff)
+            backoff = min(30.0, backoff * 1.8)
 
     def _handle(self, line: str) -> None:
         if line.startswith("PING"):

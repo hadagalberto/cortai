@@ -9,14 +9,18 @@ Como usar:
 from __future__ import annotations
 
 import json
+import re
+import time
 from pathlib import Path
 from typing import Any, Callable
 
-from pipeline.util import ROOT, log
+from pipeline.util import ROOT, log, replace_text
 
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 CLIENT_SECRET = ROOT / "client_secret.json"
 TOKEN_PATH = ROOT / "work" / "youtube_token.json"
+UPLOAD_TIMEOUT = 900
+UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
 
 # aceita o arquivo na raiz (uso local) ou em work/ (que e volume no Docker)
 CLIENT_SECRET_CANDIDATES = [ROOT / "client_secret.json", ROOT / "work" / "client_secret.json"]
@@ -41,7 +45,7 @@ def client_secret_ok() -> bool:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return False
-    return "installed" in data or "web" in data
+    return isinstance(data, dict) and ("installed" in data or "web" in data)
 
 
 def authorized() -> bool:
@@ -51,7 +55,7 @@ def authorized() -> bool:
         data = json.loads(TOKEN_PATH.read_text(encoding="utf-8"))
     except Exception:
         return False
-    return bool(data.get("refresh_token") or data.get("token"))
+    return isinstance(data, dict) and bool(data.get("refresh_token") or data.get("token"))
 
 
 def status() -> dict[str, Any]:
@@ -69,6 +73,7 @@ def status() -> dict[str, Any]:
 
 
 def _credentials():
+    import requests
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
 
@@ -78,8 +83,9 @@ def _credentials():
     if not creds.valid:
         if not creds.refresh_token:
             raise YouTubeError("token sem refresh: rode 'python cortai.py youtube auth' de novo")
-        creds.refresh(Request())
-        TOKEN_PATH.write_text(creds.to_json(), encoding="utf-8")
+        with requests.Session() as session:
+            creds.refresh(Request(session=session))
+        replace_text(TOKEN_PATH, creds.to_json())
     return creds
 
 
@@ -101,7 +107,7 @@ def authorize(port: int = 0) -> dict[str, Any]:
         success_message="Autorizado. Pode fechar esta aba.",
     )
     TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_PATH.write_text(creds.to_json(), encoding="utf-8")
+    replace_text(TOKEN_PATH, creds.to_json())
     log(f"[youtube] token salvo em {TOKEN_PATH}")
     return {"ok": True, "token_path": str(TOKEN_PATH)}
 
@@ -117,16 +123,15 @@ def upload(
     progress: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Envia o arquivo e devolve {'id', 'url'}. publish_at = ISO8601 agendado."""
+    import google_auth_httplib2
+    import httplib2
     from googleapiclient.discovery import build
-    from googleapiclient.errors import HttpError
     from googleapiclient.http import MediaFileUpload
 
     if not video.exists():
         raise YouTubeError(f"arquivo nao existe: {video}")
 
     creds = _credentials()
-    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
-
     body: dict[str, dict[str, Any]] = {
         "snippet": {
             "title": title[:100],
@@ -142,11 +147,28 @@ def upload(
     }
     if publish_at:
         body["status"]["publishAt"] = publish_at
-    media = MediaFileUpload(str(video), mimetype="video/mp4", chunksize=-1, resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    transport = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=60))
+    with build("youtube", "v3", http=transport, cache_discovery=False) as youtube:
+        media = MediaFileUpload(
+            str(video), mimetype="video/mp4", chunksize=UPLOAD_CHUNK_SIZE, resumable=True,
+        )
+        with media.stream():
+            request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+            response = _upload_chunks(request, progress)
+    vid = response.get("id") if isinstance(response, dict) else None
+    if not isinstance(vid, str) or not re.fullmatch(r"[\w-]+", vid, flags=re.ASCII):
+        raise YouTubeError("YouTube nao devolveu um id de video valido")
+    return {"id": vid, "url": f"https://youtu.be/{vid}", "title": title}
 
+
+def _upload_chunks(request: Any, progress: Callable[[float], None] | None) -> Any:
+    from googleapiclient.errors import HttpError
+
+    deadline = time.monotonic() + UPLOAD_TIMEOUT
     response = None
     while response is None:
+        if time.monotonic() >= deadline:
+            raise YouTubeError("upload excedeu o tempo limite")
         try:
             chunk, response = request.next_chunk()
         except HttpError as exc:
@@ -165,5 +187,4 @@ def upload(
         if chunk and progress:
             progress(float(chunk.progress() or 0.0))
 
-    vid = response.get("id")
-    return {"id": vid, "url": f"https://youtu.be/{vid}", "title": title}
+    return response
