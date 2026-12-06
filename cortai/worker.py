@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -20,7 +21,13 @@ from pipeline.util import log, save_json
 from . import classify as classify_mod
 from . import costs
 from .asr import ASR
-from .capture import build_capture_cmd, capture_process, resolve_stream_url
+from .capture import (
+    CAPTURE_STALL_TIMEOUT,
+    build_capture_cmd,
+    capture_process,
+    resolve_stream_url,
+    stop_capture,
+)
 from .chatlive import LiveChat
 from .db import DB
 from .facecam import FacecamCache, detect_in_range
@@ -69,7 +76,7 @@ def process_cycle(
     cfg: Any,
     router: LLMRouter | None,
     asr: ASR | None,
-    chat: LiveChat | None = None,
+    chat: LiveChat | TwitchIRC | None = None,
     db: DB | None = None,
     stream_id: int | None = None,
     slug: str = "test",
@@ -318,7 +325,7 @@ def process_cycle(
         thumb = make_thumb(out_path)
         title = (verdict.get("title") or "").strip() or f"Corte {stamp}"
         used_face = clip_face or face
-        record = {
+        record: dict[str, Any] = {
             "slug": slug,
             "score": score,
             "title": title,
@@ -420,18 +427,26 @@ class StreamWorker(threading.Thread):
         self.recent: list[float] = []
         self.face_cache = FacecamCache(self.work, cfg["facecam"])
         self.template = self._row_template()
-        self.chat: LiveChat | None = None
-        self._proc = None
+        self.chat: LiveChat | TwitchIRC | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._capture_started = 0.0
         self._backoff = 5.0
         self._idle_logged = False
 
     # -- captura -------------------------------------------------------
     def _ensure_capture(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
-            return
+            age = self.ring.newest_age()
+            if age is None:
+                age = time.monotonic() - self._capture_started
+            if age < CAPTURE_STALL_TIMEOUT:
+                return
+            log(f"[{self.slug}] captura sem segmentos novos ha {age:.0f}s")
+            stop_capture(self._proc)
         if self._proc is not None:
             log(f"[{self.slug}] capture morreu (rc={self._proc.poll()}), reiniciando")
-            self.stop.wait(self._backoff)
+            if self.stop.wait(self._backoff):
+                return
             self._backoff = min(60.0, self._backoff * 1.7)
         url = None
         if not self.source_override:
@@ -451,6 +466,7 @@ class StreamWorker(threading.Thread):
             if dropped:
                 log(f"[{self.slug}] ring limpo ({dropped} segmentos antigos)")
             self._proc = capture_process(cmd, self.work / "logs" / "capture.log")
+            self._capture_started = time.monotonic()
         except Exception as exc:
             _log(self.db, self.slug, "error", f"capture falhou: {exc}")
             self.stop.wait(self._backoff)
@@ -530,7 +546,7 @@ class StreamWorker(threading.Thread):
                 log(f"[{self.slug}] cycle falhou: {exc}")
             self.stop.wait(cycle)
 
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
+        if self._proc is not None:
+            stop_capture(self._proc)
         log(f"[{self.slug}] worker encerrado")
 

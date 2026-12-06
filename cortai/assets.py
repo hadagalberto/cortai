@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Assets do canal: upload em base64, listagem e remocao."""
+
+from __future__ import annotations
 
 import base64
 from pathlib import Path

@@ -5,10 +5,14 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import IO, Any
 
 ROOT = Path(__file__).resolve().parent.parent
+COMMAND_OUTPUT_LIMIT = 64 * 1024
 
 
 def log(msg: str) -> None:
@@ -54,19 +58,51 @@ def find_exe(name: str) -> str:
     )
 
 
-def run(cmd: Sequence[str], quiet: bool = True) -> str:
+def _read_tail(pipe: IO[bytes], tail: bytearray) -> None:
+    with pipe:
+        while chunk := pipe.read(8192):
+            tail.extend(chunk)
+            del tail[:-COMMAND_OUTPUT_LIMIT]
+
+
+def run_bounded(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
     cmd = [str(c) for c in cmd]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout, stderr = bytearray(), bytearray()
+    readers = [
+        threading.Thread(target=_read_tail, args=(pipe, tail), daemon=True)
+        for pipe, tail in ((proc.stdout, stdout), (proc.stderr, stderr))
+    ]
+    try:
+        for reader in readers:
+            reader.start()
+        code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        for reader in readers:
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(cmd, timeout)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        raise
+
+    def decode(tail: bytearray) -> str:
+        return tail.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+    return subprocess.CompletedProcess(cmd, code, decode(stdout), decode(stderr))
+
+
+def run(cmd: Sequence[str], quiet: bool = True, *, timeout: float = 300) -> str:
+    proc = run_bounded(cmd, timeout=timeout)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-25:]
         raise RuntimeError(
-            f"comando falhou ({proc.returncode}): {' '.join(cmd[:4])} ...\n"
+            f"comando falhou ({proc.returncode}): {' '.join(proc.args[:4])} ...\n"
             + "\n".join(tail)
         )
     if not quiet and proc.stderr:

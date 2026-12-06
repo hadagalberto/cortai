@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from typing import IO
 
-from pipeline.util import find_exe, log
+from pipeline.util import find_exe, log, run_bounded
 
 from .ring import RingBuffer
+
+CAPTURE_STALL_TIMEOUT = 90
+CAPTURE_LOG_LIMIT = 256 * 1024
 
 
 def streamlink_cmd() -> list[str] | None:
@@ -40,10 +46,8 @@ def resolve_stream_url(url: str, quality: str = "best") -> str:
     """Devolve a URL direta (m3u8/flv) que o ffmpeg consome."""
     sl = streamlink_cmd()
     if sl:
-        proc = subprocess.run(
+        proc = run_bounded(
             [*sl, "--stream-url", url, quality],
-            capture_output=True,
-            text=True,
             timeout=90,
         )
         out = (proc.stdout or "").strip().splitlines()
@@ -103,14 +107,37 @@ def build_capture_cmd(
     return cmd
 
 
-def capture_process(cmd: list[str], log_path: Path) -> subprocess.Popen:
+def _write_capture_log(pipe: IO[bytes], log_path: Path) -> None:
+    with pipe, log_path.open("ab") as output:
+        while chunk := os.read(pipe.fileno(), 8192):
+            if output.tell() + len(chunk) > CAPTURE_LOG_LIMIT:
+                output.seek(0)
+                output.truncate()
+            output.write(chunk)
+            output.flush()
+
+
+def capture_process(cmd: list[str], log_path: Path) -> subprocess.Popen[bytes]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = log_path.open("ab")
     log(f"[capture] ffmpeg iniciado ({log_path.name})")
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
-        stdout=fh,
-        stderr=fh,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    assert proc.stdout is not None
+    threading.Thread(target=_write_capture_log, args=(proc.stdout, log_path), daemon=True).start()
+    return proc
+
+
+def stop_capture(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)

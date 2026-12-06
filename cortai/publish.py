@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from pipeline.config import Config
 from pipeline.util import log
 
 from .db import DB
@@ -144,7 +145,7 @@ def enqueue(
     row = db.clip(clip_id)
     if not row:
         raise ValueError("clipe nao existe")
-    if not Path(row["path"] or "").exists():
+    if not Path(row["path"] or "").is_file():
         raise ValueError(f"arquivo do clipe sumiu: {row['path']}")
 
     pub = _data(cfg).get("publish") or {}
@@ -176,7 +177,14 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-def run_queue(db: DB, cfg: dict[str, Any], limit: int = 3, force: bool = False) -> list[dict[str, Any]]:
+def run_queue(
+    db: DB,
+    cfg: Config | dict[str, Any],
+    limit: int = 3,
+    force: bool = False,
+    *,
+    job_id: int | None = None,
+) -> list[dict[str, Any]]:
     """Processa jobs vencidos. Chamado pelo supervisor e pelo CLI."""
     cfg = _data(cfg)
     pub = cfg.get("publish") or {}
@@ -186,7 +194,7 @@ def run_queue(db: DB, cfg: dict[str, Any], limit: int = 3, force: bool = False) 
     results: list[dict[str, Any]] = []
 
     with _lock:
-        jobs = db.due_publish_jobs(limit)
+        jobs = db.due_publish_jobs(limit, job_id=job_id)
 
     daily_cap = int(pub.get("max_per_day") or 0)
     for job in jobs:
@@ -217,12 +225,12 @@ def run_queue(db: DB, cfg: dict[str, Any], limit: int = 3, force: bool = False) 
             continue
         row = db.clip(job["clip_id"])
         if not row:
-            db.finish_job(job["id"], "failed", "clipe nao existe")
+            db.finish_job(job["id"], "failed", "clipe nao existe", count_attempt=False)
             continue
 
         path = Path(row["path"] or "")
-        if not path.exists():
-            db.finish_job(job["id"], "failed", "arquivo sumiu")
+        if not path.is_file():
+            db.finish_job(job["id"], "failed", "arquivo sumiu", count_attempt=False)
             _mark(db, row["id"], {"state": "error", "error": "arquivo sumiu"})
             continue
 
@@ -305,9 +313,7 @@ def publish_clip(
     """Enfileira; com background=False processa na hora (CLI)."""
     state = enqueue(db, cfg, clip_id, privacy)
     if not background:
-        with _lock:
-            pass
-        run_queue(db, cfg, limit=1, force=force)
+        run_queue(db, cfg, limit=1, force=force, job_id=state["job"])
         row = db.clip(clip_id)
         if row and row["published"]:
             import json as _json

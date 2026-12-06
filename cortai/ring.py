@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from pipeline.util import find_exe, log, run
+from pipeline.util import find_exe, run
 
 SEGMENT_SECONDS = 6
 

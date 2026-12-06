@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import io
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import requests
 
@@ -57,7 +56,7 @@ class ASR:
             if self._usable(name)
         ]
         self._down: dict[str, float] = {}
-        self._local = None
+        self._local: Any = None
         if self.chain:
             log(f"[asr] cadeia: {' -> '.join(self.chain)}")
         else:

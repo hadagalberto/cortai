@@ -62,7 +62,7 @@ def _clip_row(row: Any, db: DB) -> dict[str, Any]:
     except Exception:
         published = None
     path = Path(row["path"]) if row["path"] else None
-    has_file = bool(path and path.exists())
+    file = path if path and path.exists() else None
     return {
         "id": row["id"],
         "score": row["score"],
@@ -73,10 +73,10 @@ def _clip_row(row: Any, db: DB) -> dict[str, Any]:
         "layout": meta.get("layout") or "game",
         "created_at": row["created_at"],
         "when": time.strftime("%H:%M:%S", time.localtime(row["created_at"])),
-        "video_url": f"/media/{row['id']}.mp4" if has_file else None,
+        "video_url": f"/media/{row['id']}.mp4" if file else None,
         "thumb_url": f"/media/{row['id']}.jpg",
         "has_thumb": bool(path and path.with_suffix(".jpg").exists()),
-        "size_mb": round(path.stat().st_size / 1e6, 1) if has_file else 0,
+        "size_mb": round(file.stat().st_size / 1e6, 1) if file else 0,
         "feedback": row["feedback"],
         "published": published,
     }

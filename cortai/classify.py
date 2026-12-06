@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import base64
-import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
-from pipeline.util import find_exe
+from pipeline.util import find_exe, run
 
 from . import jev
 from .llm import LLMRouter
@@ -88,7 +86,8 @@ def extract_frames(
         at = start_s + dur_s * (0.15 + 0.7 * i / max(1, count - 1))
         dest = out_dir / f"f{i}.jpg"
         try:
-            subprocess.run(
+            dest.unlink(missing_ok=True)
+            run(
                 [
                     find_exe("ffmpeg"),
                     "-y",
@@ -107,7 +106,6 @@ def extract_frames(
                     "4",
                     str(dest),
                 ],
-                capture_output=True,
                 timeout=60,
             )
             if dest.exists() and dest.stat().st_size > 0:

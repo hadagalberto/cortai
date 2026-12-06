@@ -169,7 +169,8 @@ class DB:
             f"INSERT INTO clips ({cols}) VALUES ({marks})",
             (stream_id, *fields.values()),
         )
-        return int(cur.lastrowid)
+        assert cur.lastrowid is not None
+        return cur.lastrowid
 
     def update_clip(self, clip_id: int, **fields: Any) -> None:
         for key in ("meta", "published"):
@@ -218,15 +219,17 @@ class DB:
             " VALUES (?,?,?,?,?,?,?)",
             (clip_id, "queued", 0, now, publish_at, privacy, now),
         )
-        return int(cur.lastrowid)
+        assert cur.lastrowid is not None
+        return cur.lastrowid
 
-    def due_publish_jobs(self, limit: int = 5) -> list[sqlite3.Row]:
+    def due_publish_jobs(self, limit: int = 5, *, job_id: int | None = None) -> list[sqlite3.Row]:
+        query = "SELECT * FROM publish_queue WHERE state='queued' AND next_try <= ?"
+        params = [time.time()]
+        if job_id is not None:
+            query += " AND id=?"
+            params.append(job_id)
         return list(
-            self.conn().execute(
-                "SELECT * FROM publish_queue WHERE state='queued' AND next_try <= ?"
-                " ORDER BY next_try LIMIT ?",
-                (time.time(), limit),
-            )
+            self.conn().execute(query + " ORDER BY next_try LIMIT ?", (*params, limit))
         )
 
     def claim_job(self, job_id: int) -> bool:
@@ -238,22 +241,12 @@ class DB:
 
     def finish_job(self, job_id: int, state: str, error: str | None = None,
                    next_try: float | None = None, count_attempt: bool = True) -> None:
-        if next_try is None:
-            self.conn().execute(
-                "UPDATE publish_queue SET state=?, error=? WHERE id=?", (state, error, job_id)
-            )
-        elif count_attempt:
-            self.conn().execute(
-                "UPDATE publish_queue SET state=?, error=?, attempts=attempts+1, next_try=?"
-                " WHERE id=?",
-                (state, error, next_try, job_id),
-            )
-        else:
-            # limite do YouTube nao e falha do clipe: reagenda sem gastar tentativa
-            self.conn().execute(
-                "UPDATE publish_queue SET state=?, error=?, next_try=? WHERE id=?",
-                (state, error, next_try, job_id),
-            )
+        failed_attempt = count_attempt and (next_try is not None or state == "failed")
+        self.conn().execute(
+            "UPDATE publish_queue SET state=?, error=?, attempts=attempts+?,"
+            " next_try=COALESCE(?,next_try) WHERE id=?",
+            (state, error, int(failed_attempt), next_try, job_id),
+        )
 
     def pending_publishes(self) -> int:
         row = self.conn().execute(

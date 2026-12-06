@@ -98,19 +98,15 @@ def _image_size(path: str | None) -> tuple[int, int] | None:
     tamanho: tuple[int, int] | None = None
     if alvo.is_file():
         try:
-            import subprocess
-
-            saida = subprocess.run(
+            saida = run(
                 [
                     find_exe("ffprobe"), "-v", "error", "-select_streams", "v:0",
                     "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
                     str(alvo),
                 ],
-                capture_output=True,
-                text=True,
                 timeout=20,
             )
-            largura, altura = saida.stdout.strip().split("x")[:2]
+            largura, altura = saida.strip().split("x")[:2]
             tamanho = (int(largura), int(altura))
         except Exception:
             tamanho = None
@@ -248,7 +244,7 @@ def build_ass(
                     chosen, lines = size, candidate
                     break
 
-        if lines:
+        if lines and chosen is not None:
             body = "\\N".join(_ass_escape(line) for line in lines)
             x = int(hk.get("x", w // 2))
             y = _clear_logo(x, int(hk.get("y", 200)), int(chosen), lines, logo, h)
@@ -276,8 +272,9 @@ def build_ass(
                 body = "\\N".join(_ass_escape(line) for line in lines)
                 start = max(0.0, seg["start"])
                 end = min(clip_len, seg["end"])
-                if end - start < 0.25:
-                    end = start + 0.25
+                if end <= start:
+                    continue
+                end = min(clip_len, max(end, start + 0.25))
                 out.append(
                     f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Sub,,0,0,0,,{body}"
                 )
@@ -472,7 +469,7 @@ def _pip_chain(cfg: dict[str, Any], face: dict[str, Any], bg_index: int | None =
 
     A facecam original do gameplay e desfocada para nao aparecer duplicada.
     """
-    w, h = int(cfg["width"]), int(cfg["height"])
+    w = int(cfg["width"])
     pip = max(160, int(w * float(cfg.get("pip_scale", 0.37))))
     border = int(cfg.get("pip_border", 8))
     anchor = str(cfg.get("pip_position", "tr"))

@@ -127,7 +127,7 @@ def upload(
     creds = _credentials()
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
 
-    body = {
+    body: dict[str, dict[str, Any]] = {
         "snippet": {
             "title": title[:100],
             "description": description[:5000],

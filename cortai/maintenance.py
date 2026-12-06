@@ -67,27 +67,27 @@ def purge(cfg: Any, db: DB, dry_run: bool = False) -> dict[str, Any]:
     known: set[str] = set()
     for row in db.clips(limit=100000):
         path = Path(row["path"]) if row["path"] else None
-        if path:
-            known.add(str(path.resolve()))
+        if not path:
+            continue
+        sidecars = tuple(path.with_suffix(ext) for ext in (".jpg", ".json", ".txt", ".ass"))
+        known.update(str(file.resolve()) for file in (path, *sidecars))
 
         state = _published_state(row["published"])
-        old = _age_days(row["created_at"]) >= clip_days
-        if not old or not path:
-            continue
-
-        if state != "done":
-            # nao publicado: so sai se o usuario definiu um prazo
-            if not keep_unpublished or _age_days(row["created_at"]) < keep_unpublished:
-                report["clips_kept_unpublished"] += 1
+        age = _age_days(row["created_at"])
+        if state == "done":
+            if age < clip_days:
                 continue
+        elif not keep_unpublished or age < keep_unpublished:
+            if age >= clip_days:
+                report["clips_kept_unpublished"] += 1
+            continue
 
         if not path.exists():
             continue
 
         report["clips_removed"] += 1
         report["bytes_freed"] += _size(path)
-        for extra in (path.with_suffix(".jpg"), path.with_suffix(".json"),
-                      path.with_suffix(".txt"), path.with_suffix(".ass")):
+        for extra in sidecars:
             report["bytes_freed"] += _size(extra)
             if not dry_run and extra.exists():
                 try:

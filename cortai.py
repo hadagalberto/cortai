@@ -14,6 +14,7 @@ import argparse
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -240,7 +241,12 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
         cap.build_capture_cmd(ring, source=str(src), realtime=False),
         base / "capture.log",
     )
-    proc.wait(timeout=180)
+    try:
+        proc.wait(timeout=180)
+    except subprocess.TimeoutExpired:
+        cap.stop_capture(proc)
+        print("FAIL: captura excedeu o tempo limite")
+        return 1
     segs = ring.segments()
     log(f"[selftest] {len(segs)} segmentos, {ring.buffer_seconds():.0f}s no buffer")
     if len(segs) < 4:
@@ -302,8 +308,6 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
 
 def cmd_serve(cfg: Config, args: argparse.Namespace) -> int:
     """Painel web local (ou na VPS, com senha)."""
-    import getpass
-
     from cortai.auth import Auth, config_path
     from cortai.server import serve
 

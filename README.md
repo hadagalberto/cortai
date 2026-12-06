@@ -198,6 +198,29 @@ python cortai.py selftest            # E2E offline, sem chave e sem internet
 Saída: `out/YYYY-MM-DD/<slug>/<slug>_HHMMSS_<score>.mp4` + `.txt` (legenda) + `.json`
 (metadados). Estado em `work/cortai.db` (SQLite).
 
+## Testes automatizados
+
+Na raiz do repositório, com o ambiente virtual ativo:
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+A suíte usa dados sintéticos, SQLite temporário e fakes para mídia e serviços externos.
+Os testes rodam sem FFmpeg instalado, sem `.env`, sem chaves de API e sem acesso à rede.
+O comando `python cortai.py selftest` também exercita a captura e o render reais com
+vídeo sintético quando o FFmpeg com libass está instalado.
+
+Para rodar as outras verificações da CI:
+
+```bash
+python -m compileall -q cortai.py cortai pipeline
+python -m ruff check --config pyproject.toml --no-cache cortai.py cortai pipeline tests
+python -m mypy cortai pipeline
+python -m mypy cortai.py
+```
+
 ## Senha e acesso pela rede (opcional)
 
 Se é tudo na sua máquina, **pule esta seção** — o painel já abre em `127.0.0.1`
@@ -713,28 +736,8 @@ O software não verifica permissão, não pergunta e não avisa. Essa parte é s
 
 ## Estrutura
 
-```
-cortai.py                CLI
-pipeline/                motor: áudio, detecção de picos, render, ASS
-  audio.py               STFT -> loudness/flux/centroid por segundo
-  moments.py             fusão de sinais, z-score robusto, picos
-  render.py              9:16, legenda queimada, corte
-live/                    camada tempo real
-  capture.py             streamlink -> ffmpeg segmentado
-  ring.py                buffer circular + GC
-  worker.py              ciclo: janela -> gate -> ASR -> LLM -> corte
-  supervisor.py          N workers, restart, shutdown
-  asr.py                 groq -> openai -> local
-  llm.py                 roteador OpenRouter (BYOK) com fallback
-  classify.py            prompt + frames + escolha de layout
-  facecam.py             deteccao do quadrado do streamer (YuNet)
-  branding.py            logo, @handle, CTA
-  chatlive.py            sinal de chat ao vivo
-  dashboard.py           snapshot do estado para o painel
-  server.py              painel web (stdlib) + preview + midia
-  preview.py             remux curto do ring para o preview
-  db.py                  SQLite
-```
+O mapa dos módulos, dos pontos de entrada e do fluxo de dados está no
+[documento de arquitetura](docs/ARCHITECTURE.md).
 
 ## Licença
 

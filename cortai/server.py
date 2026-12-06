@@ -6,7 +6,6 @@ import json
 import os
 import re
 import threading
-import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -131,7 +130,7 @@ def _sanitize_config(data: dict) -> dict:
     """Evita config que quebra o pipeline (numero fora de faixa, enum invalido)."""
     for path, (lo, hi) in LIMITS.items():
         keys = path.split(".")
-        node = data
+        node: dict | None = data
         for key in keys[:-1]:
             node = node.get(key) if isinstance(node, dict) else None
             if not isinstance(node, dict):
