@@ -35,15 +35,18 @@ test('settings keeps the latest preview and releases the previous object URL', {
   const released = [];
   const page = settingsPage({
     document: { getElementById: id => elements[id] },
+    // The preview needs a formatted date, independent of the runner's clock and ICU.
+    Date: class {
+      toLocaleDateString() { return '06/12/2026'; }
+    },
     fetch: () => new Promise(resolve => pending.push(resolve)),
     URL: {
       createObjectURL: value => 'blob:' + value,
       revokeObjectURL: value => released.push(value),
     },
   });
-  vm.runInContext('S = {};', page, { timeout: 1000 });
-  const first = vm.runInContext('refreshPreview()', page, { timeout: 1000 });
-  const second = vm.runInContext('refreshPreview()', page, { timeout: 1000 });
+  const [first, second] = vm.runInContext('S = {}; [refreshPreview(), refreshPreview()]', page, { timeout: 1000 });
+  assert.equal(pending.length, 2);
   pending[1]({ ok: true, blob: async () => 'new' });
   await second;
   pending[0]({ ok: true, blob: async () => 'stale' });
