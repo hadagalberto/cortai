@@ -94,7 +94,7 @@ A saída fica em `out/AAAA-MM-DD/<slug>/<slug>_HHMMSS_<score>.mp4`, com a nota m
 
 ### Autenticação do painel
 
-Em loopback o painel funciona sem senha. Para expor na rede local, configure `PANEL_PASSWORD` antes da primeira inicialização ou defina a senha com `passwd`:
+Em loopback, o painel funciona sem senha enquanto nenhuma senha estiver configurada. Para expor na rede local, configure `PANEL_PASSWORD` antes da primeira inicialização ou defina a senha com `passwd`:
 
 ```powershell
 python cortai.py passwd

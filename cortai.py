@@ -232,6 +232,9 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
     )
     try:
         proc.wait(timeout=180)
+    except KeyboardInterrupt:
+        cap.stop_capture(proc)
+        raise
     except subprocess.TimeoutExpired:
         cap.stop_capture(proc)
         print("FAIL: captura excedeu o tempo limite")
@@ -581,6 +584,9 @@ def main(argv: list[str] | None = None) -> int:
     }
     try:
         return handlers[args.cmd](cfg, args)
+    except KeyboardInterrupt:
+        log(f"{args.cmd}: operacao cancelada")
+        return 130
     except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError) as exc:
         log(f"erro em {args.cmd}: {exc}")
         return 1

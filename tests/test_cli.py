@@ -28,6 +28,26 @@ def test_public_panel_requires_configured_password(cfg, monkeypatch, capsys):
     serve.assert_not_called()
 
 
+def test_loopback_panel_uses_password_when_configured(cli, monkeypatch):
+    main, path = cli
+    serve = Mock()
+    monkeypatch.setattr("cortai.server.serve", serve)
+    args = ["--config", str(path), "serve", "--no-browser"]
+
+    assert main(args) == 0
+    assert serve.call_args.kwargs["host"] == "127.0.0.1"
+    assert not serve.call_args.kwargs["auth"].enabled
+
+    password = "synthetic loopback password"
+    monkeypatch.setenv("PANEL_PASSWORD", password)
+    assert main(args) == 0
+    monkeypatch.delenv("PANEL_PASSWORD")
+
+    assert main(args) == 0
+    auth = serve.call_args.kwargs["auth"]
+    assert auth.enabled and auth.login("127.0.0.1", password)[0]
+
+
 def test_cli_publish_reports_pending_or_failed_without_success(cfg, capsys, monkeypatch):
     source = Path(__file__).resolve().parents[1] / "cortai.py"
     cmd_publish = runpy.run_path(str(source))["cmd_publish"]
@@ -163,6 +183,32 @@ def test_cli_reports_password_prompt_eof(cli, cfg, monkeypatch, capsys):
     assert not (cfg.work_dir / "panel_auth.json").exists()
 
 
+def test_cli_cancelled_password_confirmation_preserves_existing_password(cli, cfg, monkeypatch, capsys):
+    from cortai.auth import Auth
+
+    main, path = cli
+    auth = Auth(cfg.work_dir / "panel_auth.json")
+    auth.set_password("synthetic old password")
+    original = auth.path.read_bytes()
+    new_password = "synthetic new password"
+    prompt = Mock(side_effect=[new_password, KeyboardInterrupt, new_password, new_password])
+    monkeypatch.setattr("getpass.getpass", prompt)
+
+    args = ["--config", str(path), "passwd"]
+    # The shell convention for SIGINT is 128 + signal number (2).
+    try:
+        result = main(args)
+    except KeyboardInterrupt:
+        pytest.fail("passwd let the interruption escape the CLI")
+    assert result == 130
+    error = capsys.readouterr().err
+    assert "passwd: operacao cancelada" in error and "Traceback" not in error
+    assert auth.path.read_bytes() == original
+
+    assert main(args) == 0
+    assert Auth(auth.path).login("192.0.2.10", new_password)[0]
+
+
 def test_cli_reports_video_input_and_generation_failures(cli, tmp_path, monkeypatch, capsys):
     main, path = cli
     base = ["--config", str(path)]
@@ -212,6 +258,31 @@ def test_selftest_reports_media_processing_failure(cli, monkeypatch, capsys):
     monkeypatch.setattr(worker, "process_cycle", Mock(side_effect=RuntimeError("decoder error")))
     assert main(["--config", str(path), "selftest"]) == 1
     assert "nao conseguiu processar o video sintetico: decoder error" in capsys.readouterr().err
+
+
+def test_selftest_stops_capture_when_interrupted(cli, monkeypatch, capsys):
+    main, path = cli
+    monkeypatch.setitem(main.__globals__, "find_exe", lambda name: name)
+    monkeypatch.setitem(main.__globals__, "run_cmd", lambda cmd: Path(cmd[-1]).write_bytes(b"source"))
+    monkeypatch.setattr(capture, "find_exe", lambda name: name)
+    process = Mock()
+    process.poll.return_value = None
+    process.wait.side_effect = [KeyboardInterrupt, 0]
+    monkeypatch.setattr(capture, "capture_process", Mock(return_value=process))
+    process_cycle = Mock()
+    monkeypatch.setattr(worker, "process_cycle", process_cycle)
+
+    # SIGINT exits with 128 + 2 and terminates the in-flight child before proceeding.
+    try:
+        result = main(["--config", str(path), "selftest"])
+    except KeyboardInterrupt:
+        pytest.fail("selftest let the interruption escape the CLI")
+    assert result == 130
+    error = capsys.readouterr().err
+    assert "selftest: operacao cancelada" in error and "Traceback" not in error
+    process.terminate.assert_called_once_with()
+    process.kill.assert_not_called()
+    process_cycle.assert_not_called()
 
 
 def test_cli_distinguishes_missing_and_invalid_oauth_file(cli, tmp_path, monkeypatch, capsys):
