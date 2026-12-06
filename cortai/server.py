@@ -461,7 +461,10 @@ def _handler(cfg: Any, db: DB, auth: Any = None, cookie_secure: bool = False,
                 mstop = re.match(r"^/api/streams/([^/]+)/stop$", path)
                 if mstop:
                     slug = mstop.group(1)
-                    db.set_stream_status(slug, "stopped")
+                    if not db.stop_stream(slug):
+                        self._send(404, b'{"ok":false,"error":"live nao cadastrada"}',
+                                   "application/json; charset=utf-8")
+                        return
                     body_out = json.dumps({"ok": True, "slug": slug}).encode()
                     self._send(200, body_out, "application/json; charset=utf-8")
                     return

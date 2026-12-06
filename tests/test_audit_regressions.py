@@ -8,7 +8,7 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.version import Version
 
-from cortai import chatlive, facecam, template_preview, twitch_irc
+from cortai import chatlive, facecam, preview, template_preview, twitch_irc
 from cortai.dashboard import snapshot
 from cortai.streams import detect_platform
 from pipeline import ingest
@@ -130,6 +130,42 @@ def test_preview_cache_tracks_variables_and_source_changes(cfg, monkeypatch):
     assert template_preview.preview_png(cfg, "default", variables={"streamer": "two"}) == b"second two"
     assert renderer.call_count == 3
     assert list(cfg.work_dir.iterdir()) == [source]
+
+
+def test_live_preview_keeps_previous_segment_on_media_failure(cfg, monkeypatch, clock):
+    from cortai.ring import RingBuffer
+
+    ring = RingBuffer(cfg.work_dir / "demo" / "ring")
+    out = ring.root.parent / "preview.mp4"
+    monkeypatch.setattr(preview, "time", clock)
+    monkeypatch.setattr(preview, "find_exe", lambda name: name)
+    remux = Mock(side_effect=RuntimeError("synthetic FFmpeg error"))
+    monkeypatch.setattr(preview, "run", remux)
+    assert preview.ensure(cfg, "demo") is None
+    remux.assert_not_called()
+
+    for i in range(4):
+        (ring.root / f"seg_{i:08d}.ts").write_bytes(b"synthetic segment")
+    out.write_bytes(b"previous video")
+    os.utime(out, (clock.now - 10, clock.now - 10))
+    assert preview.ensure(cfg, "demo") == out
+    assert out.read_bytes() == b"previous video"
+    remux.assert_called_once()
+
+    def render(command):
+        assert command[command.index("-protocol_whitelist") + 1] == "file"
+        inputs = Path(command[command.index("-i") + 1]).read_text().splitlines()
+        # Remux the newest three ordered segment paths and keep the output separate until it is ready.
+        assert [Path(entry.removeprefix("file '").removesuffix("'")).name for entry in inputs] == [
+            "seg_00000001.ts", "seg_00000002.ts", "seg_00000003.ts",
+        ]
+        assert Path(command[-1]) != out
+        Path(command[-1]).write_bytes(b"new video")
+
+    remux.side_effect = render
+    assert preview.ensure(cfg, "demo") == out
+    assert out.read_bytes() == b"new video"
+    assert not (out.parent / "preview.tmp.mp4").exists()
 
 
 def test_dashboard_handles_nonobject_metadata_and_unsafe_published_link(cfg, db, stream_id, monkeypatch):

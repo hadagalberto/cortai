@@ -297,8 +297,10 @@ def _run_queue(
 
         path = Path(row["path"] or "")
         if not path.is_file():
-            db.finish_job(job["id"], "failed", "arquivo sumiu", count_attempt=False)
-            _mark(db, row["id"], {"state": "error", "error": "arquivo sumiu"})
+            message = "arquivo sumiu"
+            db.finish_job(job["id"], "failed", message, count_attempt=False)
+            _mark(db, row["id"], {"state": "error", "error": message})
+            results.append({"clip": row["id"], "ok": False, "error": message})
             continue
 
         def progress(pct: float, clip_id: int = row["id"]) -> None:

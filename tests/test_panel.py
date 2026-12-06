@@ -1,4 +1,5 @@
 import base64
+import errno
 import json
 from unittest.mock import Mock
 from http.client import HTTPResponse
@@ -95,6 +96,22 @@ def test_panel_requires_five_failed_attempts_for_per_ip_lockout(
     assert auth.login("192.0.2.5", password)[0]
 
 
+def test_failed_password_save_keeps_previous_password_and_session(cfg, monkeypatch):
+    auth = Auth(cfg.work_dir / "panel_auth.json")
+    auth.set_password("synthetic original")
+    existing = auth.issue()
+    old_state = auth.path.read_bytes()
+    monkeypatch.setattr("cortai.auth.replace_text", Mock(side_effect=PermissionError))
+    with pytest.raises(PermissionError):
+        auth.set_password("synthetic replacement")
+
+    # A failed write cannot change the active password or revoke sessions.
+    assert auth.path.read_bytes() == old_state
+    assert auth.validate(existing)
+    assert auth.login("192.0.2.5", "synthetic original")[0]
+    assert not auth.login("192.0.2.5", "synthetic replacement")[0]
+
+
 @pytest.mark.parametrize("body", [b"{", b"[]", b'{"url":"ftp://example.invalid/demo"}'])
 def test_panel_rejects_bad_stream_requests_without_changing_state(cfg, db, body):
     status, _, payload = request(_handler(cfg, db), "POST", "/api/streams", body)
@@ -114,6 +131,40 @@ def test_panel_adds_then_stops_stream(cfg, db):
     assert db.streams() == []
     (row,) = db.streams(None)
     assert row["status"] == "stopped"
+
+
+def test_panel_reports_missing_stream_on_stop(cfg, db):
+    status, _, payload = request(_handler(cfg, db), "POST", "/api/streams/missing/stop")
+    # A stream removed since the panel last refreshed has no resource to stop (RFC 9110 §15.5.5).
+    assert status == 404
+    assert json.loads(payload) == {"ok": False, "error": "live nao cadastrada"}
+
+
+@pytest.mark.parametrize(("failure", "expected_status"), [(errno.EBUSY, 200), (errno.EACCES, 400)])
+def test_panel_saves_bind_mounted_config_only_for_busy_rename(
+    cfg, db, tmp_path, monkeypatch, failure, expected_status
+):
+    cfg.path = tmp_path / "config.json"
+    initial = b'{"render":{"fps":30}}'
+    cfg.path.write_bytes(initial)
+    replace = type(cfg.path).replace
+
+    def replace_file(source, target):
+        if target == cfg.path:
+            raise OSError(failure, "synthetic rename failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(type(cfg.path), "replace", replace_file)
+    status, _, _ = request(_handler(cfg, db), "POST", "/api/config", b'{"render":{"fps":24}}')
+    # A busy mount permits the in-place fallback. Permission errors leave the old file intact.
+    assert status == expected_status
+    assert cfg["render"]["fps"] == (24 if failure == errno.EBUSY else 30)
+    if failure == errno.EBUSY:
+        assert json.loads(cfg.path.read_text(encoding="utf-8")) == {"render": {"fps": 24}}
+    else:
+        assert cfg.path.read_bytes() == initial
+    assert cfg.path.with_suffix(".json.bak").read_bytes() == initial
+    assert list(tmp_path.glob(".config.json.*")) == []
 
 
 def test_local_panel_validates_host_and_write_origin(cfg, db):

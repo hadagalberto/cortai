@@ -372,7 +372,8 @@ async function publishClip(id){
 }
 async function stopStream(slug){
   if(!confirm('Parar '+slug+'?')) return;
-  await fetch('/api/streams/'+encodeURIComponent(slug)+'/stop',{method:'POST'});
+  const r=await fetch('/api/streams/'+encodeURIComponent(slug)+'/stop',{method:'POST'});
+  if(!r.ok){const d=await r.json().catch(()=>({}));alert(d.error||'Falha ao parar a live');}
   lastJson='';tick();
 }
 async function removeStream(slug, clips){

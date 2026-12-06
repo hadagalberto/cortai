@@ -1,18 +1,11 @@
-# branding/
+# Marca dos clipes
 
-Coloque aqui o `logo.png` do canal — PNG com fundo transparente, ~400px de largura.
+Coloque o logo em `branding/logo.png` ou indique outro arquivo em `branding.logo`. Um PNG com fundo transparente preserva a transparência. O logo é opcional.
 
-Ele é sobreposto no canto configurado em `config.json` → `branding.logo_position`
-(`tr`, `tl`, `br`, `bl`), com largura `logo_width`.
-
-Sem esse arquivo nada quebra: o clipe sai só com `@handle` e CTA.
-
-Outros campos em `config.json`:
-
-| campo | o que faz |
+| Campo em `branding` | Efeito |
 |---|---|
-| `handle` | `@seucanal`, desenhado acima do CTA |
-| `cta` | texto do rodapé (`SEGUE PRA MAIS`) |
-| `accent` | cor do CTA em `0xRRGGBB` |
-| `font` | caminho de `.ttf`; vazio usa Arial Black do sistema |
-| `handle_offset` / `cta_offset` | distância do rodapé em px (1080x1920) |
+| `logo_position` | Canto do logo (`tr`, `tl`, `br`, `bl`) |
+| `logo_width` | Largura do logo em pixels |
+| `handle` e `cta` | Nome do canal e texto do rodapé. A chamada fornecida é `SEGUE PRA MAIS` |
+| `accent` | Cor usada pela marca, no formato `0xRRGGBB` |
+| `layout` | Posições, tamanhos e cores explícitos dos textos. Ajuste `layout.handle.y` e `layout.cta.y` para mover o rodapé |

@@ -146,7 +146,7 @@ def test_queue_fails_without_upload_if_queued_file_disappears(
     path.unlink()
     upload = Mock()
     monkeypatch.setattr(publish.yt, "upload", upload)
-    assert publish.run_queue(db, cfg) == []
+    assert publish.run_queue(db, cfg) == [{"clip": clip, "ok": False, "error": "arquivo sumiu"}]
     upload.assert_not_called()
     assert queue_row(db, job)["state"] == "failed"
     assert json.loads(db.clip(clip)["published"]) == {

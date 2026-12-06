@@ -1,12 +1,13 @@
 import json
 from datetime import datetime
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from cortai import worker
+from cortai import supervisor, worker
 
 
 @pytest.fixture
@@ -160,3 +161,52 @@ def test_worker_stops_before_render_if_cancelled_during_classification(cycle, mo
     monkeypatch.setattr(worker.classify_mod, "heuristic", cancelled)
     assert worker.process_cycle(**kwargs, stop=stop) == []
     rendered.assert_not_called()
+
+
+def test_supervisor_reloads_selected_config_and_waits_for_old_worker(
+    cfg, db, stream_id, tmp_path, monkeypatch, clock
+):
+    # Legacy databases can contain slugs created before validation was added.
+    db.conn().execute(
+        "INSERT INTO streams(slug, url, platform, status, created_at)"
+        " VALUES('../outside', 'https://fixture.invalid/demo', 'other', 'active', 1)"
+    )
+    cfg.path = tmp_path / "selected.json"
+    settings = {**cfg.data, "publish": {"min_gap_minutes": 23}}
+    cfg.path.write_text(json.dumps(settings), encoding="utf-8")
+
+    first_worker = Mock()
+    first_worker.is_alive.side_effect = [True, True, False]
+    replacement = Mock()
+    spawn = Mock(side_effect=[first_worker, replacement])
+    monkeypatch.setattr(supervisor, "StreamWorker", spawn)
+    queue = Mock()
+    monkeypatch.setattr("cortai.publish.run_queue", queue)
+
+    def refresh_iteration(action):
+        clock.now += 5
+        if action == "stop":
+            db.set_stream_status("demo", "stopped")
+        elif action == "restart":
+            _, _, _, _, _, stop = spawn.call_args.args
+            assert stop.is_set()
+            db.set_stream_status("demo", "active")
+        elif action == "check":
+            assert spawn.call_count == 1
+        else:
+            raise KeyboardInterrupt
+
+    actions = iter(["stop", "restart", "check", "exit"])
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(
+        time=clock.time, strftime=clock.strftime, sleep=lambda _: refresh_iteration(next(actions)),
+    ))
+
+    assert supervisor.run(cfg, db) == 0
+    # A reactivated stream keeps its first worker until it has shut down.
+    assert [call.args[0]["slug"] for call in spawn.call_args_list] == ["demo", "demo"]
+    first_worker.start.assert_called_once()
+    replacement.start.assert_called_once()
+    assert spawn.call_args.args[-1].is_set()
+    replacement.join.assert_called_once_with(timeout=30)
+    queue.assert_called_once()
+    assert queue.call_args.args[1]["publish"]["min_gap_minutes"] == 23

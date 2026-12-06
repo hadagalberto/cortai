@@ -4,9 +4,9 @@ O cortai acompanha lives, usa áudio e chat para encontrar momentos candidatos e
 
 ## Entrada e execução
 
-- `python cortai.py add --url URL` cadastra uma live. `python cortai.py run` inicia o supervisor e `python cortai.py serve` inicia o painel HTTP, por padrão em `127.0.0.1:8787`.
+- `cortai.py` é a entrada da CLI para cadastrar lives, executar o supervisor e iniciar o painel HTTP, por padrão em `127.0.0.1:8787`. [Exemplos de uso](../README.md#uso)
 - `pipeline/config.py` combina os padrões, `config.json` e os overrides `CORTAI_*`. A CLI também carrega `.env` para variáveis como as chaves dos provedores. O painel atualiza `config.json`.
-- A aplicação roda a partir dos arquivos Python. Instale as dependências de `requirements.txt` com Python 3.10 ou mais recente. A captura e o render usam FFmpeg, FFprobe e libass. A CI compila os módulos para bytecode e executa os testes offline no Linux e no Windows. [Instruções de instalação](../README.md#instalação)
+- A captura e o render usam FFmpeg, FFprobe e libass. A CI compila os módulos para bytecode, verifica lint e tipos e executa os testes offline no Linux e no Windows. [Verificações locais](../CONTRIBUTING.md#verificações)
 
 ## Fluxo do clipe
 

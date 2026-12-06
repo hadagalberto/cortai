@@ -9,13 +9,9 @@ clipe é uma opinião do modelo, não uma medida de resultado.
 
 **Ideia:** depois de publicar, ler as estatísticas do vídeo e gravar no banco.
 
-```
-clips.analytics = {"views": 1234, "likes": 45, "comments": 8,
-                   "checked_at": ..., "first_24h_views": 800}
-```
-
-- Fonte: YouTube Data API `videos.list(part=statistics)` — custa **1 unidade**, dá
-  `viewCount`, `likeCount`, `commentCount`. Suficiente para começar.
+- Dados propostos por clipe: visualizações, curtidas, comentários, data da última
+  coleta e visualizações nas primeiras 24 horas. A fonte seria o recurso de
+  estatísticas dos vídeos da YouTube Data API.
 - Retenção e CTR de impressão exigem a **YouTube Analytics API** (outro escopo OAuth:
   `yt-analytics.readonly`). Vale depois do primeiro passo.
 - Coleta: job diário nos primeiros 7 dias de cada vídeo (o pico de Shorts é nas
@@ -30,17 +26,7 @@ clips.analytics = {"views": 1234, "likes": 45, "comments": 8,
 4. Ranking de layout: `pip` vs `face` vs `game` por views. Hoje é escolha do modelo
    sem nenhum retorno.
 
-**Esboço de código:**
-
-```python
-# live/analytics.py
-def collect(db, cfg, days=7):
-    for clip in db.clips_with_youtube_id(max_age_days=days):
-        stats = yt.video_stats(clip.youtube_id)   # videos.list, 1 unidade
-        db.update_clip(clip.id, analytics=stats)
-```
-
-CLI: `cortai.py analytics` (coleta) e `cortai.py report` (tabela score × views).
+Uma interface futura poderia oferecer coleta e relatório de nota por visualizações.
 
 ## 2. Um token por canal
 
@@ -50,9 +36,8 @@ upload escolhe pelo template da live.
 
 ## 3. Instalador / updater
 
-Amigos clonam o repo e fazem `git pull` na mão. Um `cortai.py update` (git pull +
-pip install + aviso de restart) economizaria suporte. Um pacote zip com ffmpeg
-embutido seria o próximo nível.
+Um atualizador poderia reunir a atualização do checkout e das dependências e avisar
+quando o supervisor precisar ser reiniciado.
 
 ## 4. Variação de gancho e título
 
@@ -61,6 +46,6 @@ não listados). Só faz sentido medir depois do item 1.
 
 ## 5. Fila com prioridade
 
-Hoje a fila é FIFO. Se saírem 10 clipes de uma vez, todos publicam no mesmo horário —
-o que pode canibalizar o alcance. Distribuir dentro da janela de `schedule_hours`,
-um a cada N minutos.
+A fila já distribui publicações automáticas usando `publish.schedule_hours` e
+`publish.min_gap_minutes`. A ideia pendente é dar prioridade a determinados clipes
+dentro da fila.

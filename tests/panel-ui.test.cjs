@@ -4,9 +4,13 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
+function pageScript(name) {
+  const file = fs.readFileSync(path.join(__dirname, '..', 'cortai', name), 'utf8');
+  return file.split('<script>')[1].split('</script>')[0];
+}
+
 function settingsPage(globals = {}) {
-  const file = fs.readFileSync(path.join(__dirname, '..', 'cortai', 'pages.py'), 'utf8');
-  const script = file.split('<script>')[1].split('</script>')[0].replace(/\bload\(\);\s*$/, '');
+  const script = pageScript('pages.py').replace(/\bload\(\);\s*$/, '');
   const context = vm.createContext({ window: { addEventListener() {} }, ...globals });
   vm.runInContext(script, context, { timeout: 1000 });
   return context;
@@ -54,4 +58,35 @@ test('settings keeps the latest preview and releases the previous object URL', {
   // A delayed response cannot replace the preview for a later edit.
   assert.equal(image.src, 'blob:new');
   assert.deepEqual(released, ['blob:old']);
+});
+
+test('home reports a stop failure and refreshes the stream list', { timeout: 4000 }, async () => {
+  const alerts = [];
+  const requests = [];
+  const responses = [
+    { ok: false, json: async () => ({ error: 'live nao cadastrada' }) },
+    { ok: true },
+  ];
+  const page = vm.createContext({
+    document: { getElementById: () => ({ addEventListener() {} }) },
+    confirm: () => true,
+    alert: message => alerts.push(message),
+    fetch: async (url, options) => {
+      requests.push([url, options.method]);
+      return responses.shift();
+    },
+  });
+  const script = pageScript('pages_home.py').replace(/tick\(\);setInterval\(tick,3000\);\s*$/, '');
+  vm.runInContext(script, page, { timeout: 1000 });
+  vm.runInContext('tick = () => { refreshes += 1; }; var refreshes = 0;', page, { timeout: 1000 });
+
+  // A stale stream can return 404. Show its reason and refresh state, then allow a successful stop.
+  await vm.runInContext('stopStream("demo")', page, { timeout: 1000 });
+  await vm.runInContext('stopStream("demo")', page, { timeout: 1000 });
+  assert.deepEqual(alerts, ['live nao cadastrada']);
+  assert.deepEqual(requests, [
+    ['/api/streams/demo/stop', 'POST'],
+    ['/api/streams/demo/stop', 'POST'],
+  ]);
+  assert.equal(page.refreshes, 2);
 });

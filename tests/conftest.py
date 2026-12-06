@@ -1,7 +1,10 @@
+import json
 import os
+import runpy
 import socket
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -22,7 +25,9 @@ class Clock:
 
 
 @pytest.fixture(autouse=True)
-def isolated_environment(monkeypatch):
+def isolated_environment(monkeypatch, tmp_path):
+    from cortai import publish_youtube
+
     def offline(*args, **kwargs):
         pytest.fail("The suite must use fakes for network I/O")
 
@@ -38,6 +43,8 @@ def isolated_environment(monkeypatch):
             "PANEL_PASSWORD",
         }:
             monkeypatch.delenv(key)
+    monkeypatch.setattr(publish_youtube, "CLIENT_SECRET_CANDIDATES", [tmp_path / "client_secret.json"])
+    monkeypatch.setattr(publish_youtube, "TOKEN_PATH", tmp_path / "youtube_token.json")
 
 
 @pytest.fixture
@@ -69,3 +76,15 @@ def db(cfg):
 @pytest.fixture
 def stream_id(db):
     return db.add_stream("demo", "https://live.example.invalid/demo", "other", "Demo")
+
+
+@pytest.fixture
+def cli(cfg, db, tmp_path, monkeypatch):
+    from pipeline import util
+
+    config = tmp_path / "cli.json"
+    config.write_text(json.dumps(cfg.data), encoding="utf-8")
+    monkeypatch.setattr(util, "load_dotenv", lambda: None)
+    main = runpy.run_path(str(Path(__file__).resolve().parents[1] / "cortai.py"))["main"]
+    monkeypatch.setitem(main.__globals__, "db_for", lambda cfg: db)
+    return main, config

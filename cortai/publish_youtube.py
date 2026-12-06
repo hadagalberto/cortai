@@ -37,15 +37,23 @@ def client_secret_path() -> Path | None:
     return None
 
 
-def client_secret_ok() -> bool:
-    path = client_secret_path()
-    if not path:
-        return False
+def _valid_client_secret(path: Path) -> bool:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return False
-    return isinstance(data, dict) and ("installed" in data or "web" in data)
+    if not isinstance(data, dict):
+        return False
+    client = data.get("web", data.get("installed"))
+    return isinstance(client, dict) and all(
+        isinstance(client.get(key), str) and client[key].strip()
+        for key in ("client_id", "auth_uri", "token_uri")
+    )
+
+
+def client_secret_ok() -> bool:
+    path = client_secret_path()
+    return path is not None and _valid_client_secret(path)
 
 
 def authorized() -> bool:
@@ -60,14 +68,16 @@ def authorized() -> bool:
 
 def status() -> dict[str, Any]:
     path = client_secret_path()
+    can_authorize = path is not None and _valid_client_secret(path)
+    has_token = authorized()
     # para PUBLICAR basta o token: ele carrega client_id/secret para o refresh.
     # o client_secret.json so e necessario para autorizar uma vez.
     return {
-        "client_secret": client_secret_ok(),
+        "client_secret": can_authorize,
         "client_secret_path": str(path) if path else None,
-        "can_authorize": client_secret_ok(),
-        "authorized": authorized(),
-        "ready": authorized(),
+        "can_authorize": can_authorize,
+        "authorized": has_token,
+        "ready": has_token,
         "token_path": str(TOKEN_PATH),
     }
 
@@ -91,14 +101,19 @@ def _credentials():
 
 def authorize(port: int = 0) -> dict[str, Any]:
     """Abre o navegador, autoriza e salva o token. Precisa rodar uma vez."""
-    if not client_secret_ok():
+    secret_file = client_secret_path()
+    if secret_file is None:
         raise YouTubeError(
             "client_secret.json nao encontrado. Coloque na raiz do projeto ou em work/. "
             "Veja o README, secao 'Publicar no YouTube'."
         )
+    if not _valid_client_secret(secret_file):
+        raise YouTubeError(
+            f"credencial OAuth invalida em {secret_file}. "
+            "Baixe novamente o JSON do cliente OAuth no Google Cloud."
+        )
     from google_auth_oauthlib.flow import InstalledAppFlow
 
-    secret_file = client_secret_path()
     flow = InstalledAppFlow.from_client_secrets_file(str(secret_file), SCOPES)
     creds = flow.run_local_server(
         port=port,

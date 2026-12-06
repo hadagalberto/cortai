@@ -130,10 +130,17 @@ class DB:
         )
 
     def set_stream_status(self, slug: str, status: str) -> None:
-        self.conn().execute(
+        self._set_stream_status(slug, status)
+
+    def stop_stream(self, slug: str) -> bool:
+        return self._set_stream_status(slug, "stopped")
+
+    def _set_stream_status(self, slug: str, status: str) -> bool:
+        result = self.conn().execute(
             "UPDATE streams SET status=?, last_seen=? WHERE slug=?",
             (status, time.time(), slug),
         )
+        return result.rowcount == 1
 
     def streams(self, status: str | None = "active") -> list[sqlite3.Row]:
         if status:
