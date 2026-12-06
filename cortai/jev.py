@@ -39,16 +39,20 @@ def decide(
                 "X-Title": "cortai",
             },
             json={"model": model, "state": state, "questions": questions},
-            timeout=timeout,
+            timeout=timeout, allow_redirects=False,
         )
+        if resp.status_code >= 300:
+            log(f"[jev] HTTP {resp.status_code}")
+            return None
+        data = resp.json()
+        if not isinstance(data, dict) or not all(
+            isinstance(data.get(key) or {}, dict) for key in ("answers", "usage")
+        ):
+            return None
     except Exception as exc:
-        log(f"[jev] falhou: {exc}")
+        log(f"[jev] falhou: {type(exc).__name__}")
         return None
     ms = int((time.perf_counter() - t0) * 1000)
-    if resp.status_code >= 300:
-        log(f"[jev] HTTP {resp.status_code}: {resp.text[:300]}")
-        return None
-    data = resp.json()
     return {
         "answers": data.get("answers") or {},
         "usage": data.get("usage") or {},

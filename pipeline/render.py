@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -27,11 +28,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def _ass_time(t: float) -> str:
-    t = max(0.0, t)
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = t % 60
-    return f"{h}:{m:02d}:{s:05.2f}"
+    seconds, fraction = divmod(round(max(0.0, t) * 100), 100)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}.{fraction:02d}"
 
 
 def _ass_escape(text: str) -> str:
@@ -39,6 +39,7 @@ def _ass_escape(text: str) -> str:
         text.replace("\\", "\\\\")
         .replace("{", "\\{")
         .replace("}", "\\}")
+        .replace("\r", " ")
         .replace("\n", " ")
     )
 
@@ -63,6 +64,8 @@ def _wrap(text: str, max_chars: int, max_lines: int = 2) -> list[str]:
 
 def _ass_color(value: str | None, fallback: str = "0xFFFFFF") -> str:
     raw = str(value or fallback).replace("0x", "").replace("#", "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{1,8}", raw):
+        raw = fallback.removeprefix("0x")
     raw = raw[-6:].rjust(6, "0")
     r, g, b = raw[0:2], raw[2:4], raw[4:6]
     return ("&H00" + b + g + r).upper()
@@ -98,19 +101,15 @@ def _image_size(path: str | None) -> tuple[int, int] | None:
     tamanho: tuple[int, int] | None = None
     if alvo.is_file():
         try:
-            import subprocess
-
-            saida = subprocess.run(
+            saida = run(
                 [
                     find_exe("ffprobe"), "-v", "error", "-select_streams", "v:0",
                     "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x",
                     str(alvo),
                 ],
-                capture_output=True,
-                text=True,
                 timeout=20,
             )
-            largura, altura = saida.stdout.strip().split("x")[:2]
+            largura, altura = saida.strip().split("x")[:2]
             tamanho = (int(largura), int(altura))
         except Exception:
             tamanho = None
@@ -205,7 +204,7 @@ def build_ass(
         ASS_HEADER.format(
             w=w,
             h=h,
-            font=cfg.get("font") or "Arial Black",
+            font=re.sub(r"[,\r\n]", " ", str(cfg.get("font") or "Arial Black")),
             sub_size=sub_size,
             karaoke_size=int(cfg.get("karaoke_size") or 96),
             karaoke_mv=int(cfg.get("karaoke_margin_v") or 300),
@@ -248,7 +247,7 @@ def build_ass(
                     chosen, lines = size, candidate
                     break
 
-        if lines:
+        if lines and chosen is not None:
             body = "\\N".join(_ass_escape(line) for line in lines)
             x = int(hk.get("x", w // 2))
             y = _clear_logo(x, int(hk.get("y", 200)), int(chosen), lines, logo, h)
@@ -276,8 +275,9 @@ def build_ass(
                 body = "\\N".join(_ass_escape(line) for line in lines)
                 start = max(0.0, seg["start"])
                 end = min(clip_len, seg["end"])
-                if end - start < 0.25:
-                    end = start + 0.25
+                if end <= start:
+                    continue
+                end = min(clip_len, max(end, start + 0.25))
                 out.append(
                     f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Sub,,0,0,0,,{body}"
                 )
@@ -346,9 +346,12 @@ def _word_events(
     max_words = int(cfg.get("karaoke_words") or 3)
     usable = width - 128
     max_chars = max(10, int(usable / (size * 0.58)))
-    accent = cfg.get("karaoke_accent") or "&H0000FFFF"  # amarelo (AABBGGRR)
+    accent = str(cfg.get("karaoke_accent") or "&H0000FFFF")
+    if not re.fullmatch(r"&H[0-9a-fA-F]{6,8}&?", accent):
+        accent = "&H0000FFFF"
+    accent = accent.rstrip("&")
 
-    words = [w for w in words if w["start"] < clip_len]
+    words = [w for w in words if w["start"] < clip_len and w["end"] > 0]
     if not words:
         return []
 
@@ -396,13 +399,24 @@ def _word_events(
 
 
 def _escape_filter_path(path: Path) -> str:
-    return str(path.resolve()).replace("\\", "/").replace(":", "\\:")
+    # FFmpeg parses a filtergraph token, then parses the filter option value.
+    value = path.resolve().as_posix()
+    value = re.sub(r"([\\':])", r"\\\1", value)
+    return "'" + value.replace("'", r"'\''") + "'"
 
 
 def _fps_prefix(cfg: dict[str, Any]) -> str:
     """Descarta frames antes de filtrar: live de 60fps entregava 60 e saia a 30."""
     fps = int(cfg.get("fps") or 30)
     return f"fps={fps}," if fps > 0 else ""
+
+
+def validate_size(cfg: dict[str, Any]) -> None:
+    width, height = int(cfg["width"]), int(cfg["height"])
+    if not (2 <= width <= 8192 and 2 <= height <= 8192 and width * height <= 7680 * 4320):
+        raise ValueError("dimensoes de render fora do limite de 8K")
+    if width % 2 or height % 2:
+        raise ValueError("largura e altura precisam ser pares para YUV 4:2:0")
 
 
 def _game_chain(cfg: dict[str, Any], src: str = "0:v", bg_index: int | None = None) -> str:
@@ -412,7 +426,8 @@ def _game_chain(cfg: dict[str, Any], src: str = "0:v", bg_index: int | None = No
     if mode == "crop":
         focus = min(0.95, max(0.05, float(cfg.get("focus_x", 0.5))))
         return (
-            f"[{src}]{pre}scale=-2:{h},crop={w}:{h}:(iw-{w})*{focus}:0,setsar=1[v0]"
+            f"[{src}]{pre}scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,"
+            f"crop={w}:{h}:(iw-{w})*{focus}:(ih-{h})/2,setsar=1[v0]"
         )
     if mode != "pad_blur":
         raise ValueError(f"render.mode invalido: {mode}")
@@ -472,7 +487,7 @@ def _pip_chain(cfg: dict[str, Any], face: dict[str, Any], bg_index: int | None =
 
     A facecam original do gameplay e desfocada para nao aparecer duplicada.
     """
-    w, h = int(cfg["width"]), int(cfg["height"])
+    w = int(cfg["width"])
     pip = max(160, int(w * float(cfg.get("pip_scale", 0.37))))
     border = int(cfg.get("pip_border", 8))
     anchor = str(cfg.get("pip_position", "tr"))
@@ -569,7 +584,7 @@ def _filters(
             build_ass(transcript, hook, clip_len, cfg, brand=branding, variables=variables),
             encoding="utf-8",
         )
-        chain += f";[v0]ass=filename='{_escape_filter_path(ass_path)}'[v1]"
+        chain += f";[v0]ass=filename={_escape_filter_path(ass_path)}[v1]"
     else:
         chain += ";[v0]null[v1]"
 
@@ -593,6 +608,7 @@ def render_clip(
     focus_x: float | None = None,
     variables: dict[str, Any] | None = None,
 ) -> Path:
+    validate_size(cfg)
     clip_len = max(1.0, end_s - start_s)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -661,6 +677,7 @@ def render_still(
     variables: dict[str, Any] | None = None,
 ) -> Path:
     """Mesmo visual do clipe, mas um unico frame (preview do editor)."""
+    validate_size(cfg)
     render_cfg = {**cfg, "focus_x": focus_x} if focus_x is not None else cfg
     extra, idx = _brand_inputs(branding)
     ass_path = out_path.with_suffix(".ass") if render_cfg.get("burn_subs", True) else None

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
 from typing import Any
 
 import numpy as np
@@ -34,13 +33,16 @@ class LiveChat(threading.Thread):
 
         backoff = 5
         while not self.stop.is_set():
+            downloader = ChatDownloader()
             try:
-                chat = ChatDownloader().get_chat(self.url, message_groups=["messages"])
+                chat = downloader.get_chat(
+                    self.url, message_groups=["messages"], inactivity_timeout=60, max_attempts=3,
+                )
                 self.alive = True
-                backoff = 5
                 for msg in chat:
                     if self.stop.is_set():
                         return
+                    backoff = 5
                     ts = int(time.time())
                     is_hype = bool(HYPE.search(msg.get("message") or ""))
                     bucket = self.buckets.setdefault(ts, [0, 0])
@@ -50,10 +52,12 @@ class LiveChat(threading.Thread):
                     self.total += 1
                     self._prune(ts)
             except Exception as exc:
-                self.alive = False
                 log(f"[chat] reconectando ({exc.__class__.__name__}) em {backoff}s")
-                self.stop.wait(backoff)
-                backoff = min(60, backoff * 2)
+            finally:
+                self.alive = False
+                downloader.close()
+            self.stop.wait(backoff)
+            backoff = min(60, backoff * 2)
 
     def _prune(self, now: int) -> None:
         if self.total % 2000:

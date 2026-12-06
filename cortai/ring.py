@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from pipeline.util import find_exe, log, run
+from pipeline.util import find_exe, run, write_concat_list
 
 SEGMENT_SECONDS = 6
 
@@ -25,6 +25,9 @@ class RingBuffer:
         self.list_path = root / "segments.csv"
 
     # -- ffmpeg output args --------------------------------------------
+    def _max_files(self) -> int:
+        return max(4, int(self.keep_seconds / self.segment_seconds) + 4)
+
     def sink_args(self) -> list[str]:
         return [
             "-f",
@@ -37,6 +40,8 @@ class RingBuffer:
             "mpegts",
             "-segment_list_type",
             "csv",
+            "-segment_list_size",
+            str(self._max_files()),
             "-segment_list",
             str(self.list_path),
             "-c:v",
@@ -61,7 +66,7 @@ class RingBuffer:
     def gc(self) -> int:
         """Remove segmentos mais antigos que keep_seconds. Devolve quantos saiu."""
         segs = self.segments()
-        max_files = max(4, int(self.keep_seconds / self.segment_seconds) + 4)
+        max_files = self._max_files()
         removed = 0
         while len(segs) > max_files:
             victim = segs.pop(0)
@@ -104,7 +109,10 @@ class RingBuffer:
         segs = self.segments()
         if not segs:
             return None
-        return max(0.0, time.time() - segs[-1].stat().st_mtime)
+        try:
+            return max(0.0, time.time() - segs[-1].stat().st_mtime)
+        except FileNotFoundError:
+            return None
 
     # -- materializacao ------------------------------------------------
     def materialize(self, span_s: float, out_path: Path) -> Path | None:
@@ -114,10 +122,7 @@ class RingBuffer:
             return None
         out_path.parent.mkdir(parents=True, exist_ok=True)
         list_file = out_path.with_suffix(".txt")
-        list_file.write_text(
-            "\n".join(f"file '{f.resolve().as_posix()}'" for f in files) + "\n",
-            encoding="utf-8",
-        )
+        write_concat_list(list_file, files)
         run(
             [
                 find_exe("ffmpeg"),
@@ -129,6 +134,8 @@ class RingBuffer:
                 "concat",
                 "-safe",
                 "0",
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 str(list_file),
                 "-c",

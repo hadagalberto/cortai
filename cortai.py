@@ -12,16 +12,18 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
+import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 from pipeline.config import Config
-from pipeline.util import ROOT, find_exe, load_dotenv, log
+from pipeline.util import ROOT, find_exe, load_dotenv, log, run as run_cmd
 
 from cortai.db import DB
+from cortai.streams import detect_platform, make_slug
 
 
 def db_for(cfg: Config) -> DB:
@@ -37,41 +39,26 @@ def db_for(cfg: Config) -> DB:
     return DB(path)
 
 
-def detect_platform(url: str) -> str:
-    if "twitch.tv" in url:
-        return "twitch"
-    if "youtube.com" in url or "youtu.be" in url:
-        return "youtube"
-    if "kick.com" in url:
-        return "kick"
-    return "other"
-
-
-def make_slug(url: str, platform: str) -> str:
-    if platform == "youtube":
-        m = re.search(r"[?&]v=([\w-]{6,})", url)
-        if m:
-            return f"yt-{m.group(1)}"
-        m = re.search(r"/(?:channel|@)([\w.-]+)", url)
-        if m:
-            return f"yt-{m.group(1).lower()}"
-    tail = url.rstrip("/").split("/")[-1]
-    slug = re.sub(r"[^\w.-]+", "-", tail).strip("-").lower() or "live"
-    return slug[:40]
-
-
 def cmd_add(cfg: Config, args: argparse.Namespace) -> int:
+    from cortai.streams import add
+
     db = db_for(cfg)
-    platform = args.platform or detect_platform(args.url)
-    slug = args.slug or make_slug(args.url, platform)
-    sid = db.add_stream(slug, args.url, platform, args.title or "")
+    platform = args.platform or detect_platform(args.url.strip())
+    slug = args.slug or make_slug(args.url.strip(), platform)
+    try:
+        slug, sid = add(db, args.url, platform, args.title or "", slug)
+    except ValueError as exc:
+        print(f"erro: {exc}")
+        return 1
     print(f"live cadastrada: {slug} (id {sid}, {platform})")
     return 0
 
 
 def cmd_rm(cfg: Config, args: argparse.Namespace) -> int:
     db = db_for(cfg)
-    db.set_stream_status(args.slug, "stopped")
+    if not db.stop_stream(args.slug):
+        log(f"erro: live '{args.slug}' nao cadastrada. Confira com 'python cortai.py list'.")
+        return 1
     print(f"{args.slug} parada")
     return 0
 
@@ -110,13 +97,15 @@ def cmd_clips(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
+    from cortai.asr import ASR
+    from cortai.capture import streamlink_cmd
+
     ok = True
 
-    def check(label: str, good: bool, hint: str = "") -> None:
+    def check(label: str, good: bool, hint: str = "", *, optional: bool = False) -> None:
         nonlocal ok
-        mark = "OK " if good else "FAIL"
-        if not good:
-            ok = False
+        mark = "OK" if good else "AVISO" if optional else "FAIL"
+        ok = ok and (good or optional)
         print(f"  [{mark}] {label}" + (f"  -> {hint}" if not good and hint else ""))
 
     print("binarios:")
@@ -127,10 +116,17 @@ def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
             print(f"         {path}")
         except FileNotFoundError as exc:
             check(exe, False, str(exc))
+            continue
+        if exe == "ffmpeg":
+            try:
+                details = run_cmd([path, "-hide_banner", "-h", "filter=ass"], timeout=10)
+                has_ass = any(line.strip() == "Filter ass" for line in details.splitlines())
+                check("FFmpeg com libass", has_ass, "instale uma build com o filtro ass")
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                check("FFmpeg com libass", False, "nao foi possivel listar os filtros")
 
-    check("streamlink (opcional, mas melhor p/ twitch)",
-          __import__("cortai.capture", fromlist=["streamlink_cmd"]).streamlink_cmd() is not None,
-          "pip install streamlink")
+    check("streamlink (opcional, mas melhor p/ twitch)", streamlink_cmd() is not None,
+          "python -m pip install streamlink", optional=True)
     try:
         import yt_dlp  # noqa: F401
 
@@ -142,7 +138,7 @@ def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
 
         check("chat-downloader (sinal de chat)", True)
     except Exception:
-        check("chat-downloader", False, "pip install chat-downloader")
+        check("chat-downloader", False, "python -m pip install chat-downloader", optional=True)
     try:
         import cv2  # noqa: F401
 
@@ -150,21 +146,16 @@ def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
 
         model = ensure_model()
         check(f"facecam: opencv {cv2.__version__} + YuNet", bool(model),
-              "sem modelo a deteccao de facecam fica desligada")
+              "sem modelo a deteccao local de facecam fica desligada", optional=True)
     except Exception:
-        check("facecam: opencv-python-headless", False, "pip install opencv-python-headless")
+        check("facecam: opencv-python-headless", False, "python -m pip install opencv-python-headless",
+              optional=True)
 
     print("chaves:")
     check("OPENROUTER_API_KEY (juiz)", bool(os.environ.get("OPENROUTER_API_KEY")))
-    has_asr = bool(os.environ.get("GROQ_API_KEY") or os.environ.get("OPENAI_API_KEY"))
-    check("ASR: GROQ_API_KEY ou OPENAI_API_KEY", has_asr, "sem isso nao ha legenda")
-    if not has_asr:
-        try:
-            import faster_whisper  # noqa: F401
-
-            print("         faster-whisper local disponivel")
-        except Exception:
-            pass
+    asr = ASR(cfg["asr"])
+    check("ASR: " + (" -> ".join(asr.chain) or "nenhum backend disponivel"), bool(asr),
+          "confira asr.chain e as chaves dos provedores em .env")
 
     print("config:")
     providers = cfg["llm"].get("providers") or []
@@ -172,7 +163,6 @@ def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
     for p in providers:
         key = bool(os.environ.get(p.get("key_env", "")))
         print(f"         {p['name']}: {p['model']} [{p['key_env']} {'ok' if key else 'vazio'}]")
-    check("branding/logo.png (opcional)", True)
     free = shutil.disk_usage(ROOT).free / 1e9
     need = float(cfg["live"]["buffer_seconds"]) * 0.5 / 60 * (cfg["live"].get("max_streams", 5))
     check(f"disco livre {free:.0f} GB", free > 5, "buffer de varias lives enche rapido")
@@ -195,10 +185,8 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
 
     src = base / "source.mp4"
     log("[selftest] gerando video sintetico (40s, 2 explosioes de audio)")
-    from pipeline.util import run as run_cmd
-
-    run_cmd(
-        [
+    try:
+        run_cmd([
             find_exe("ffmpeg"),
             "-y",
             "-hide_banner",
@@ -231,8 +219,10 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
             "aac",
             "-shortest",
             str(src),
-        ]
-    )
+        ])
+    except RuntimeError as exc:
+        log(f"erro: selftest nao conseguiu gerar o video sintetico. Confira 'python cortai.py doctor'. {exc}")
+        return 1
 
     ring = RingBuffer(base / "ring", keep_seconds=120, segment_seconds=4)
     log("[selftest] segmentando (buffer circular)")
@@ -240,7 +230,15 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
         cap.build_capture_cmd(ring, source=str(src), realtime=False),
         base / "capture.log",
     )
-    proc.wait(timeout=180)
+    try:
+        proc.wait(timeout=180)
+    except KeyboardInterrupt:
+        cap.stop_capture(proc)
+        raise
+    except subprocess.TimeoutExpired:
+        cap.stop_capture(proc)
+        print("FAIL: captura excedeu o tempo limite")
+        return 1
     segs = ring.segments()
     log(f"[selftest] {len(segs)} segmentos, {ring.buffer_seconds():.0f}s no buffer")
     if len(segs) < 4:
@@ -251,6 +249,7 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
         {
             **cfg.data,
             "live": {**cfg["live"], "window_s": 32, "cycle_s": 8, "min_buffer_s": 20},
+            "classify": {**cfg["classify"], "jev": {"enabled": False}},
             "moments": {
                 **cfg["moments"],
                 "pre_roll_s": 6,
@@ -274,18 +273,15 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
         ],
         "language": "pt",
     }
-    clips = process_cycle(
-        ring=ring,
-        work_dir=base / "cycle",
-        cfg=test_cfg,
-        router=None,
-        asr=None,
-        out_dir=base / "out",
-        slug="selftest",
-        force_keep=True,
-        min_score=0.0,
-        transcript_stub=stub,
-    )
+    try:
+        clips = process_cycle(
+            ring=ring, work_dir=base / "cycle", cfg=test_cfg, router=None, asr=None,
+            out_dir=base / "out", slug="selftest", force_keep=True, min_score=0.0,
+            transcript_stub=stub,
+        )
+    except RuntimeError as exc:
+        log(f"erro: selftest nao conseguiu processar o video sintetico: {exc}")
+        return 1
 
     if not clips:
         print("FAIL: nenhum clipe gerado")
@@ -302,8 +298,6 @@ def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
 
 def cmd_serve(cfg: Config, args: argparse.Namespace) -> int:
     """Painel web local (ou na VPS, com senha)."""
-    import getpass
-
     from cortai.auth import Auth, config_path
     from cortai.server import serve
 
@@ -318,31 +312,22 @@ def cmd_serve(cfg: Config, args: argparse.Namespace) -> int:
 
     public = args.host not in ("127.0.0.1", "localhost", "::1")
     if public and not auth.enabled:
-        import secrets as _secrets
-
-        generated = _secrets.token_urlsafe(12)
-        auth.set_password(generated)
-        bar = "=" * 62
-        print(bar)
-        print("  senha do painel gerada automaticamente")
-        print(f"  SENHA: {generated}")
-        print("  anote agora — ela nao aparece de novo")
-        print("  troque depois com:  python cortai.py passwd")
-        print(bar)
-        print("", flush=True)
+        print("defina PANEL_PASSWORD ou rode 'python cortai.py passwd' antes de expor o painel")
+        return 1
 
     if public and not args.secure_cookie:
         print("aviso: sem TLS, a senha trafega em texto claro na rede.")
         print("       use um proxy com HTTPS na frente (nginx/caddy) e --secure-cookie")
-    serve(
-        cfg,
-        db_for(cfg),
-        port=args.port,
-        open_browser=not args.no_browser,
-        host=args.host,
-        auth=auth,
-        cookie_secure=args.secure_cookie,
-    )
+    db = db_for(cfg)
+    try:
+        serve(
+            cfg, db, port=args.port, open_browser=not args.no_browser, host=args.host,
+            auth=auth, cookie_secure=args.secure_cookie,
+        )
+    except OSError as exc:
+        log(f"erro: nao foi possivel iniciar o painel em {args.host}:{args.port}: {exc}. "
+            "Confira --host ou escolha outra --port.")
+        return 1
     return 0
 
 
@@ -380,7 +365,7 @@ def cmd_queue(cfg: Config, args: argparse.Namespace) -> int:
         )
         results = run_queue(db, cfg, limit=args.limit, force=True)
         print(_json.dumps(results, indent=2, ensure_ascii=False))
-        return 0
+        return int(any(not result["ok"] for result in results))
     rows = db.conn().execute(
         "SELECT id, clip_id, state, attempts, next_try, publish_at, error"
         " FROM publish_queue ORDER BY id DESC LIMIT 20"
@@ -419,8 +404,11 @@ def cmd_publish(cfg: Config, args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"erro: {exc}")
         return 1
-    print(f"publicado: {state.get('url')}")
-    return 0
+    if state.get("state") == "done" and state.get("url"):
+        print(f"publicado: {state['url']}")
+        return 0
+    print(state.get("error") or "clipe aguardando publicacao")
+    return 1
 
 
 def cmd_passwd(cfg: Config, args: argparse.Namespace) -> int:
@@ -429,12 +417,16 @@ def cmd_passwd(cfg: Config, args: argparse.Namespace) -> int:
     from cortai.auth import Auth, config_path
 
     auth = Auth(config_path(cfg))
-    pw = getpass.getpass("nova senha do painel: ")
-    if len(pw) < 8:
-        print("senha curta: minimo 8 caracteres")
-        return 1
-    if pw != getpass.getpass("repita: "):
-        print("nao confere")
+    try:
+        pw = getpass.getpass("nova senha do painel: ")
+        if len(pw) < 8:
+            print("senha curta: minimo 8 caracteres")
+            return 1
+        if pw != getpass.getpass("repita: "):
+            print("as senhas nao conferem")
+            return 1
+    except EOFError:
+        log("erro: execute passwd em um terminal interativo.")
         return 1
     auth.set_password(pw)
     print(f"senha definida ({auth.path})")
@@ -445,27 +437,40 @@ def cmd_facecam(cfg: Config, args: argparse.Namespace) -> int:
     """Detecta (ou redetecta) a facecam de uma live, para conferir o enquadramento."""
     from cortai.facecam import FacecamCache, detect
     from cortai.ring import RingBuffer
+    from cortai.streams import stream_work
 
     if args.file:
         window = Path(args.file).expanduser().resolve()
-        if not window.exists():
-            print(f"arquivo nao existe: {window}")
+        if not window.is_file():
+            print(f"arquivo de video nao encontrado: {window}")
             return 1
     elif not args.slug:
         print("informe o slug da live ou use --file gravacao.mp4")
         return 1
     else:
-        work = cfg.work_dir / args.slug
+        work = stream_work(cfg.work_dir, args.slug)
+        if work is None:
+            print("slug invalido")
+            return 1
         ring = RingBuffer(work / "ring", keep_seconds=int(cfg["live"]["buffer_seconds"]))
         window = work / "facecam_probe.mp4"
         if window.exists():
             window.unlink()
-        if not ring.materialize(25, window):
+        try:
+            materialized = ring.materialize(25, window)
+        except RuntimeError as exc:
+            log(f"erro: nao foi possivel ler o buffer de {args.slug}: {exc}")
+            return 1
+        if not materialized:
             print(f"sem buffer suficiente para {args.slug} (a live esta rodando?)")
             return 1
 
-    rect = detect(window, samples=int(cfg["facecam"].get("samples", 20)),
-                  pad=float(cfg["facecam"].get("pad", 2.6)))
+    try:
+        rect = detect(window, samples=int(cfg["facecam"].get("samples", 20)),
+                      pad=float(cfg["facecam"].get("pad", 2.6)))
+    except RuntimeError as exc:
+        log(f"erro: nao foi possivel analisar o video {window}: {exc}")
+        return 1
     if not rect:
         print("nenhuma facecam detectada (rosto nao aparece ou nao esta num canto)")
         return 1
@@ -482,9 +487,15 @@ def cmd_facecam(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def port_number(value: str) -> int:
+    port = int(value)
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError("porta precisa estar entre 0 e 65535 (0 = automatica)")
+    return port
+
+
 def main(argv: list[str] | None = None) -> int:
-    load_dotenv()
-    parser = argparse.ArgumentParser(prog="lives", description=__doc__)
+    parser = argparse.ArgumentParser(prog="cortai.py", description=__doc__)
     parser.add_argument("--config", default=None)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -518,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     p_face.add_argument("--file", default=None, help="video local em vez do buffer")
 
     p_serve = sub.add_parser("serve", help="painel web para acompanhar")
-    p_serve.add_argument("--port", type=int, default=8787)
+    p_serve.add_argument("--port", type=port_number, default=8787)
     p_serve.add_argument("--host", default="127.0.0.1", help="0.0.0.0 para expor na rede")
     p_serve.add_argument("--secure-cookie", action="store_true", help="use atras de HTTPS")
     p_serve.add_argument("--no-browser", action="store_true")
@@ -527,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_yt = sub.add_parser("youtube", help="configura publicacao no YouTube")
     p_yt.add_argument("action", choices=["auth", "status"])
-    p_yt.add_argument("--port", type=int, default=0, help="porta do retorno do OAuth")
+    p_yt.add_argument("--port", type=port_number, default=0, help="porta do retorno do OAuth")
 
     p_pub = sub.add_parser("publish", help="envia um clipe para o YouTube")
     p_pub.add_argument("--clip", type=int, required=True)
@@ -541,7 +552,19 @@ def main(argv: list[str] | None = None) -> int:
     p_queue.add_argument("--limit", type=int, default=10)
 
     args = parser.parse_args(argv)
-    cfg = Config.load(Path(args.config) if args.config else None)
+    config_path = Path(args.config) if args.config else ROOT / "config.json"
+    try:
+        load_dotenv()
+    except (OSError, ValueError) as exc:
+        log(f"erro ao ler .env: {exc}")
+        return 1
+    try:
+        if args.config and not config_path.is_file():
+            raise ValueError("arquivo nao encontrado")
+        cfg = Config.load(config_path)
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        log(f"erro na configuracao {config_path}: {exc}")
+        return 1
 
     handlers = {
         "add": cmd_add,
@@ -559,7 +582,14 @@ def main(argv: list[str] | None = None) -> int:
         "purge": cmd_purge,
         "queue": cmd_queue,
     }
-    return handlers[args.cmd](cfg, args)
+    try:
+        return handlers[args.cmd](cfg, args)
+    except KeyboardInterrupt:
+        log(f"{args.cmd}: operacao cancelada")
+        return 130
+    except (OSError, sqlite3.Error, subprocess.TimeoutExpired, ValueError) as exc:
+        log(f"erro em {args.cmd}: {exc}")
+        return 1
 
 
 if __name__ == "__main__":
