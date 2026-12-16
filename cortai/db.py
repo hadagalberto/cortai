@@ -100,13 +100,18 @@ class DB:
         if c is None:
             c = sqlite3.connect(self.path, timeout=30, isolation_level=None)
             c.row_factory = sqlite3.Row
-            c.execute("PRAGMA journal_mode=WAL")
             c.execute("PRAGMA busy_timeout=15000")
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA foreign_keys=ON")
             self._local.conn = c
         return c
 
     # -- streams -------------------------------------------------------
     def add_stream(self, slug: str, url: str, platform: str, title: str = "") -> int:
+        from .streams import valid_slug
+
+        if not valid_slug(slug):
+            raise ValueError("slug invalido")
         c = self.conn()
         now = time.time()
         c.execute(
@@ -125,10 +130,17 @@ class DB:
         )
 
     def set_stream_status(self, slug: str, status: str) -> None:
-        self.conn().execute(
+        self._set_stream_status(slug, status)
+
+    def stop_stream(self, slug: str) -> bool:
+        return self._set_stream_status(slug, "stopped")
+
+    def _set_stream_status(self, slug: str, status: str) -> bool:
+        result = self.conn().execute(
             "UPDATE streams SET status=?, last_seen=? WHERE slug=?",
             (status, time.time(), slug),
         )
+        return result.rowcount == 1
 
     def streams(self, status: str | None = "active") -> list[sqlite3.Row]:
         if status:
@@ -142,19 +154,21 @@ class DB:
     def remove_stream(self, slug: str) -> dict[str, Any]:
         """Apaga o canal e os clipes dele. Devolve os arquivos para quem for limpar."""
         c = self.conn()
-        row = c.execute("SELECT id FROM streams WHERE slug=?", (slug,)).fetchone()
-        if not row:
-            return {"ok": False, "slug": slug, "clips": 0, "files": []}
-        sid = int(row["id"])
-        clips = list(c.execute("SELECT id, path FROM clips WHERE stream_id=?", (sid,)))
-        ids = [int(r["id"]) for r in clips]
-        if ids:
-            marks = ",".join("?" * len(ids))
-            c.execute(f"DELETE FROM publish_queue WHERE clip_id IN ({marks})", ids)
-            c.execute(f"DELETE FROM clips WHERE id IN ({marks})", ids)
-        c.execute("DELETE FROM streams WHERE id=?", (sid,))
+        c.execute("BEGIN IMMEDIATE")
+        with c:
+            row = c.execute("SELECT id FROM streams WHERE slug=?", (slug,)).fetchone()
+            if not row:
+                return {"ok": False, "slug": slug, "clips": 0, "files": []}
+            sid = row["id"]
+            clips = list(c.execute("SELECT path FROM clips WHERE stream_id=?", (sid,)))
+            c.execute(
+                "DELETE FROM publish_queue WHERE clip_id IN (SELECT id FROM clips WHERE stream_id=?)",
+                (sid,),
+            )
+            c.execute("DELETE FROM clips WHERE stream_id=?", (sid,))
+            c.execute("DELETE FROM streams WHERE id=?", (sid,))
         files = [str(r["path"]) for r in clips if r["path"]]
-        return {"ok": True, "slug": slug, "clips": len(ids), "files": files}
+        return {"ok": True, "slug": slug, "clips": len(clips), "files": files}
 
     # -- clips ---------------------------------------------------------
     def add_clip(self, stream_id: int, **fields: Any) -> int:
@@ -169,7 +183,8 @@ class DB:
             f"INSERT INTO clips ({cols}) VALUES ({marks})",
             (stream_id, *fields.values()),
         )
-        return int(cur.lastrowid)
+        assert cur.lastrowid is not None
+        return cur.lastrowid
 
     def update_clip(self, clip_id: int, **fields: Any) -> None:
         for key in ("meta", "published"):
@@ -218,42 +233,44 @@ class DB:
             " VALUES (?,?,?,?,?,?,?)",
             (clip_id, "queued", 0, now, publish_at, privacy, now),
         )
-        return int(cur.lastrowid)
+        assert cur.lastrowid is not None
+        return cur.lastrowid
 
-    def due_publish_jobs(self, limit: int = 5) -> list[sqlite3.Row]:
+    def due_publish_jobs(self, limit: int = 5, *, job_id: int | None = None) -> list[sqlite3.Row]:
+        query = "SELECT * FROM publish_queue WHERE state='queued' AND next_try <= ?"
+        params = [time.time()]
+        if job_id is not None:
+            query += " AND id=?"
+            params.append(job_id)
         return list(
-            self.conn().execute(
-                "SELECT * FROM publish_queue WHERE state='queued' AND next_try <= ?"
-                " ORDER BY next_try LIMIT ?",
-                (time.time(), limit),
-            )
+            self.conn().execute(query + " ORDER BY next_try LIMIT ?", (*params, limit))
         )
 
     def claim_job(self, job_id: int) -> bool:
         cur = self.conn().execute(
-            "UPDATE publish_queue SET state='uploading' WHERE id=? AND state='queued'",
-            (job_id,),
+            "UPDATE publish_queue SET state='uploading'"
+            " WHERE id=? AND state='queued' AND next_try <= ?"
+            " AND NOT EXISTS (SELECT 1 FROM publish_queue AS running"
+            " WHERE running.clip_id=publish_queue.clip_id AND running.state='uploading')",
+            (job_id, time.time()),
+        )
+        return cur.rowcount > 0
+
+    def defer_job(self, job_id: int, next_try: float, error: str | None = None) -> bool:
+        cur = self.conn().execute(
+            "UPDATE publish_queue SET next_try=?, error=? WHERE id=? AND state='queued'",
+            (next_try, error, job_id),
         )
         return cur.rowcount > 0
 
     def finish_job(self, job_id: int, state: str, error: str | None = None,
                    next_try: float | None = None, count_attempt: bool = True) -> None:
-        if next_try is None:
-            self.conn().execute(
-                "UPDATE publish_queue SET state=?, error=? WHERE id=?", (state, error, job_id)
-            )
-        elif count_attempt:
-            self.conn().execute(
-                "UPDATE publish_queue SET state=?, error=?, attempts=attempts+1, next_try=?"
-                " WHERE id=?",
-                (state, error, next_try, job_id),
-            )
-        else:
-            # limite do YouTube nao e falha do clipe: reagenda sem gastar tentativa
-            self.conn().execute(
-                "UPDATE publish_queue SET state=?, error=?, next_try=? WHERE id=?",
-                (state, error, next_try, job_id),
-            )
+        failed_attempt = count_attempt and (next_try is not None or state == "failed")
+        self.conn().execute(
+            "UPDATE publish_queue SET state=?, error=?, attempts=attempts+?,"
+            " next_try=COALESCE(?,next_try) WHERE id=?",
+            (state, error, int(failed_attempt), next_try, job_id),
+        )
 
     def pending_publishes(self) -> int:
         row = self.conn().execute(
@@ -266,7 +283,7 @@ class DB:
         try:
             row = self.conn().execute(
                 "SELECT MAX(json_extract(published,'$.at')) t FROM clips"
-                " WHERE json_extract(published,'$.state')='done'"
+                " WHERE CASE WHEN json_valid(published) THEN json_extract(published,'$.state')='done' END"
             ).fetchone()
             return float(row["t"]) if row and row["t"] else None
         except Exception:
@@ -275,7 +292,7 @@ class DB:
     def pending_publish_times(self) -> list[float]:
         rows = self.conn().execute(
             "SELECT publish_at FROM publish_queue"
-            " WHERE state IN ('queued','uploading') AND publish_at IS NOT NULL"
+            " WHERE state IN ('queued','uploading') AND publish_at > 0"
         )
         return [float(r["publish_at"]) for r in rows]
 

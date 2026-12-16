@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import io
+import math
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import requests
 
@@ -57,7 +57,7 @@ class ASR:
             if self._usable(name)
         ]
         self._down: dict[str, float] = {}
-        self._local = None
+        self._local: Any = None
         if self.chain:
             log(f"[asr] cadeia: {' -> '.join(self.chain)}")
         else:
@@ -94,7 +94,7 @@ class ASR:
                     return result
             except Exception as exc:
                 self._down[name] = time.time() + 120
-                log(f"[asr] {name} falhou ({exc}) -> proximo")
+                log(f"[asr] {name} falhou ({type(exc).__name__}) -> proximo")
         return None
 
     # -- remoto --------------------------------------------------------
@@ -121,7 +121,7 @@ class ASR:
                     headers={"Authorization": f"Bearer {key}"},
                     files={"file": (wav.name, fh.read(), "audio/wav")},
                     data=data,
-                    timeout=300,
+                    timeout=300, allow_redirects=False,
                 )
             if resp.status_code < 300:
                 return _shape(resp.json(), _wav_duration(wav))
@@ -133,7 +133,7 @@ class ASR:
             if resp.status_code in RETRY and attempt < 4:
                 time.sleep(2**attempt)
                 continue
-            last = RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            last = RuntimeError(f"HTTP {resp.status_code}")
             break
         raise last or RuntimeError("asr falhou")
 
@@ -227,12 +227,19 @@ def _shape(payload: dict[str, Any], duration: float | None = None) -> dict[str, 
     if not text:
         text = " ".join(s["text"] for s in segments)
     usage = payload.get("usage") or {}
+    seconds = float(usage.get("seconds") or duration or 0.0)
+    cost = float(usage.get("cost") or 0.0)
+    for item in [*segments, *(word for seg in segments for word in seg["words"])]:
+        if not (0 <= item["start"] <= item["end"] < math.inf):
+            raise ValueError("timestamp invalido da transcricao")
+    if not (0 <= seconds < math.inf and 0 <= cost < math.inf):
+        raise ValueError("uso invalido da transcricao")
     return {
         "text": text,
         "segments": segments,
         "language": payload.get("language"),
-        "usage_seconds": round(float(usage.get("seconds") or duration or 0.0), 2),
-        "usage_cost": round(float(usage.get("cost") or 0.0), 6),
+        "usage_seconds": round(seconds, 2),
+        "usage_cost": round(cost, 6),
     }
 
 

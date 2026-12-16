@@ -590,7 +590,7 @@ class FacecamCache:
 
         rect = (
             detect_jev(window, samples=int(self.cfg.get("jev_samples", 3)))
-            if str(self.cfg.get("provider", "yunet")) == "jev"
+            if str(self.cfg.get("provider", "yunet")) == "jev" and jev.ready()
             else detect(
                 window,
                 samples=int(self.cfg.get("samples", 20)),

@@ -10,6 +10,8 @@ from typing import Any
 from .db import DB
 from .ring import SEGMENT_SECONDS
 from . import publish_youtube as yt
+from .publish import uploaded_today
+from .streams import stream_work, web_url
 
 
 def _ring_info(work: Path) -> dict[str, Any]:
@@ -19,7 +21,10 @@ def _ring_info(work: Path) -> dict[str, Any]:
     segs = sorted(ring.glob("seg_*.ts"), key=lambda p: p.name)
     if not segs:
         return {"buffer_s": 0.0, "files": 0, "age_s": None, "live": False, "newest": None}
-    newest = segs[-1].stat().st_mtime
+    try:
+        newest = segs[-1].stat().st_mtime
+    except FileNotFoundError:
+        return {"buffer_s": 0.0, "files": 0, "age_s": None, "live": False, "newest": None}
     age = time.time() - newest
     return {
         "buffer_s": round(len(segs) * SEGMENT_SECONDS, 1),
@@ -61,8 +66,20 @@ def _clip_row(row: Any, db: DB) -> dict[str, Any]:
         published = json.loads(row["published"]) if row["published"] else None
     except Exception:
         published = None
+    if not isinstance(meta, dict):
+        meta = {}
+    if not isinstance(published, dict):
+        published = None
+    if published and "url" in published:
+        try:
+            web_url(published["url"])
+        except ValueError:
+            published.pop("url")
     path = Path(row["path"]) if row["path"] else None
-    has_file = bool(path and path.exists())
+    try:
+        size = path.stat().st_size if path and path.is_file() else None
+    except OSError:
+        size = None
     return {
         "id": row["id"],
         "score": row["score"],
@@ -73,10 +90,10 @@ def _clip_row(row: Any, db: DB) -> dict[str, Any]:
         "layout": meta.get("layout") or "game",
         "created_at": row["created_at"],
         "when": time.strftime("%H:%M:%S", time.localtime(row["created_at"])),
-        "video_url": f"/media/{row['id']}.mp4" if has_file else None,
+        "video_url": f"/media/{row['id']}.mp4" if size is not None else None,
         "thumb_url": f"/media/{row['id']}.jpg",
         "has_thumb": bool(path and path.with_suffix(".jpg").exists()),
-        "size_mb": round(path.stat().st_size / 1e6, 1) if has_file else 0,
+        "size_mb": round((size or 0) / 1e6, 1),
         "feedback": row["feedback"],
         "published": published,
     }
@@ -85,7 +102,9 @@ def _clip_row(row: Any, db: DB) -> dict[str, Any]:
 def snapshot(cfg: Any, db: DB) -> dict[str, Any]:
     streams = []
     for row in db.streams(None):
-        work = cfg.work_dir / row["slug"]
+        work = stream_work(cfg.work_dir, row["slug"])
+        if work is None:
+            continue
         info = _ring_info(work)
         clip_rows = db.conn().execute(
             "SELECT COUNT(*) AS n FROM clips WHERE stream_id=?", (row["id"],)
@@ -182,16 +201,7 @@ def _auto_publish(cfg: Any) -> dict[str, Any]:
 
 
 def _published_today(db: DB) -> int:
-    try:
-        row = db.conn().execute(
-            "SELECT COUNT(*) AS c FROM clips WHERE published IS NOT NULL"
-            " AND json_extract(published,'$.state')='done'"
-            " AND json_extract(published,'$.at') >= ?",
-            (_start_of_day(),),
-        ).fetchone()
-        return int(row["c"] or 0)
-    except Exception:
-        return 0
+    return uploaded_today(db)
 
 
 def _start_of_day() -> float:

@@ -11,6 +11,7 @@ from pipeline.util import log
 from .asr import ASR
 from .db import DB
 from .llm import router_from_config
+from .streams import stream_work
 from .worker import StreamWorker
 
 
@@ -27,7 +28,7 @@ def run(
         rows = db.streams("active")
         if only:
             rows = [r for r in rows if r["slug"] == only]
-        return {r["slug"]: r for r in rows}
+        return {r["slug"]: r for r in rows if stream_work(cfg.work_dir, r["slug"]) is not None}
 
     initial = active_rows()
     if not initial:
@@ -83,7 +84,7 @@ def run(
             try:
                 from pipeline.config import Config
 
-                live_cfg = Config.load()
+                live_cfg = Config.load(getattr(cfg, "path", None))
             except Exception:
                 pass
 
@@ -116,16 +117,19 @@ def run(
                     continue
                 worker = workers[slug]
                 if not worker.is_alive():
-                    db.log(slug, "error", "worker morreu, reiniciando")
+                    if not events[slug].is_set():
+                        db.log(slug, "error", "worker morreu, reiniciando")
                     spawn(row, "morreu -> reiniciando")
             # saiu do painel
             for slug in list(workers):
                 if slug not in active:
-                    events[slug].set()
-                    del workers[slug]
-                    del events[slug]
-                    db.log(slug, "info", "removida do painel, worker encerrado")
-                    log(f"[supervisor] {slug} removida -> parando")
+                    if not events[slug].is_set():
+                        events[slug].set()
+                        db.log(slug, "info", "removida do painel, parando worker")
+                        log(f"[supervisor] {slug} removida -> parando")
+                    if not workers[slug].is_alive():
+                        del workers[slug]
+                        del events[slug]
 
             if time.time() - last_report > 60:
                 last_report = time.time()

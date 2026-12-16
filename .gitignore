@@ -26,6 +26,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.cortai-test-tmp/
 .mypy_cache/
 
 # credenciais do google

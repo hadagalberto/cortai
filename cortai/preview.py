@@ -7,7 +7,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from pipeline.util import find_exe, run
+from pipeline.util import confined_path, find_exe, run, write_concat_list
+
+from .streams import stream_work
 
 _locks: dict[str, threading.Lock] = {}
 _guard = threading.Lock()
@@ -22,13 +24,20 @@ def _lock(slug: str) -> threading.Lock:
 
 def ensure(cfg: Any, slug: str, max_age: float = 5.0) -> Path | None:
     """Garante um preview.mp4 fresco (<= max_age). Devolve o arquivo ou None."""
-    work = cfg.work_dir / slug
+    work = stream_work(cfg.work_dir, slug)
+    if work is None:
+        return None
     ring_dir = work / "ring"
-    if not ring_dir.is_dir():
+    if not ring_dir.is_dir() or not confined_path(work, ring_dir):
         return None
 
     out = work / "preview.mp4"
-    fresh = out.exists() and (time.time() - out.stat().st_mtime) < max_age
+    if not confined_path(work, out):
+        return None
+    try:
+        fresh = (time.time() - out.stat().st_mtime) < max_age
+    except FileNotFoundError:
+        fresh = False
     if fresh:
         return out
     if out.exists() and not fresh and _lock(slug).locked():
@@ -42,10 +51,7 @@ def ensure(cfg: Any, slug: str, max_age: float = 5.0) -> Path | None:
             return out if out.exists() else None
 
         list_file = work / "preview.txt"
-        list_file.write_text(
-            "\n".join(f"file '{p.resolve().as_posix()}'" for p in segs) + "\n",
-            encoding="utf-8",
-        )
+        write_concat_list(list_file, segs)
         tmp = work / "preview.tmp.mp4"
         run(
             [
@@ -58,6 +64,8 @@ def ensure(cfg: Any, slug: str, max_age: float = 5.0) -> Path | None:
                 "concat",
                 "-safe",
                 "0",
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 str(list_file),
                 "-t",

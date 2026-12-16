@@ -172,15 +172,26 @@ def _apply_env(data: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(node.get(part), dict):
                 node[part] = {}
             node = node[part]
-        node[path[-1]] = _coerce(raw, node.get(path[-1]))
+        try:
+            node[path[-1]] = _coerce(raw, node.get(path[-1]))
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"{key} tem um valor numerico invalido") from exc
     return data
 
 
 class Config:
+    path: Path | None = None
+
     def __init__(self, data: dict[str, Any]):
         self.data = data
-        self.work_dir = (ROOT / data["work_dir"]).resolve()
-        self.out_dir = (ROOT / data["out_dir"]).resolve()
+        self.work_dir = self._directory("work_dir")
+        self.out_dir = self._directory("out_dir")
+
+    def _directory(self, key: str) -> Path:
+        try:
+            return (ROOT / self.data[key]).resolve()
+        except TypeError as exc:
+            raise TypeError(f"{key} precisa ser um caminho de diretorio") from exc
 
     def __getitem__(self, key: str) -> Any:
         return self.data[key]
@@ -189,7 +200,18 @@ class Config:
         return self.data[key]
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "Config":
+    def load(cls, path: Path | None = None, *, apply_env: bool = True) -> "Config":
         p = path or (ROOT / "config.json")
-        data = load_json(p, {}) or {}
-        return cls(_apply_env(_deep_merge(DEFAULTS, data)))
+        data = load_json(p, {})
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("o arquivo precisa conter um objeto JSON")
+        config = cls.from_file_data(data, apply_env=apply_env)
+        config.path = p.resolve()
+        return config
+
+    @classmethod
+    def from_file_data(cls, data: dict[str, Any], *, apply_env: bool = True) -> "Config":
+        merged = _deep_merge(DEFAULTS, data)
+        return cls(_apply_env(merged) if apply_env else merged)

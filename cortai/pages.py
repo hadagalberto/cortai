@@ -142,7 +142,9 @@ function cap(s){ if(!s) return s; return s.charAt(0).toUpperCase()+s.slice(1); }
 function g(p){return p.split('.').reduce((o,k)=>(o==null?undefined:o[k]),S);}
 function s(p,v){const ks=p.split('.');let o=S;for(let i=0;i<ks.length-1;i++){o[ks[i]]=o[ks[i]]||{};o=o[ks[i]];}o[ks[ks.length-1]]=v;}
 function hexToNum(h){return '0x'+String(h||'#FFD400').replace('#','').toUpperCase();}
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 function numToHex(v){return '#'+String(v||'0xFFD400').replace(/^0x/i,'').slice(-6);}
+function options(values){return values.map(value=>'<option>'+esc(value)+'</option>').join('');}
 
 function buildSchema(){
   F.length=0;
@@ -227,10 +229,10 @@ function control(it){
   const p=it.p, t=it.t||'text', v=g(p);
   if(t==='bool') return '<label class="sw"><input type="checkbox" data-p="'+p+'" data-t="bool" '+(v?'checked':'')+'><span></span></label>';
   if(t==='sel') return '<select class="inp" data-p="'+p+'" data-t="sel">'+it.opts.map(o=>'<option value="'+o[0]+'"'+(String(v)===o[0]?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>';
-  if(t==='color') return '<input class="inp" type="color" data-p="'+p+'" data-t="color" value="'+numToHex(v)+'">';
-  if(t==='num') return '<input class="inp" type="number" data-p="'+p+'" data-t="num" value="'+(v==null?'':v)+'" '+(it.min!=null?'min="'+it.min+'" ':'')+(it.max!=null?'max="'+it.max+'" ':'')+(it.step?'step="'+it.step+'"':'')+(it.u?' placeholder="'+it.u+'"':'')+'>';
-  if(t==='list') return '<input class="inp" type="text" data-p="'+p+'" data-t="list" value="'+((v||[]).join(', '))+'">';
-  return '<input class="inp" type="text" data-p="'+p+'" data-t="text" value="'+(v==null?'':String(v).replace(/"/g,'&quot;'))+'">';
+  if(t==='color') return '<input class="inp" type="color" data-p="'+p+'" data-t="color" value="'+esc(numToHex(v))+'">';
+  if(t==='num') return '<input class="inp" type="number" data-p="'+p+'" data-t="num" value="'+esc(v)+'" '+(it.min!=null?'min="'+it.min+'" ':'')+(it.max!=null?'max="'+it.max+'" ':'')+(it.step?'step="'+it.step+'"':'')+(it.u?' placeholder="'+it.u+'"':'')+'>';
+  if(t==='list') return '<input class="inp" type="text" data-p="'+p+'" data-t="list" value="'+esc(Array.isArray(v)?v.join(', '):'')+'">';
+  return '<input class="inp" type="text" data-p="'+p+'" data-t="text" value="'+esc(v)+'">';
 }
 
 const TABS=[['geral','Captura'],['momento','Detecção'],['juiz','Classificador'],['video','Vídeo'],['marca','Marca'],['template','Template'],['publicacao','Publicação'],['manutencao','Manutenção'],['transcricao','Transcrição']];
@@ -267,10 +269,10 @@ function templateHtml(){
   const campos = blocos.map(([k,label,size,color])=>{
     const e=el(k,size,color);
     return '<div class="tpl-row"><div class="tpl-name">'+label+'</div>'+
-      '<input class="inp" type="number" data-tpl="'+k+'.x" value="'+e.x+'" title="X">'+
-      '<input class="inp" type="number" data-tpl="'+k+'.y" value="'+e.y+'" title="Y">'+
-      '<input class="inp" type="number" data-tpl="'+k+'.size" value="'+e.size+'" title="tamanho">'+
-      '<input class="inp c" type="color" data-tpl="'+k+'.color" value="'+(typeof numToHex==='function'?numToHex(e.color):'#FFFFFF')+'">'+
+      '<input class="inp" type="number" data-tpl="'+k+'.x" value="'+esc(e.x)+'" title="X">'+
+      '<input class="inp" type="number" data-tpl="'+k+'.y" value="'+esc(e.y)+'" title="Y">'+
+      '<input class="inp" type="number" data-tpl="'+k+'.size" value="'+esc(e.size)+'" title="tamanho">'+
+      '<input class="inp c" type="color" data-tpl="'+k+'.color" value="'+esc(numToHex(e.color))+'">'+
     '</div>';
   }).join('');
 
@@ -281,7 +283,7 @@ function templateHtml(){
   const pool = (bg.images||[]);
   const thumbs = (assets.bg||[]).map(a=>{
     const on = pool.includes(a.path);
-    return '<button type="button" class="thumb'+(on?' on':'')+'" data-pick="'+a.path+'" title="'+a.name+'">'+
+    return '<button type="button" class="thumb'+(on?' on':'')+'" data-pick="'+esc(a.path)+'" title="'+esc(a.name)+'">'+
       '<img src="/media/asset?p='+encodeURIComponent(a.path)+'" alt=""></button>';
   }).join('') || '<div class="hint">nenhuma imagem enviada</div>';
 
@@ -291,7 +293,7 @@ function templateHtml(){
     '<div class="tpl-head tpl-row"><div class="tpl-name">elemento</div><div>X</div><div>Y</div><div>tamanho</div><div>cor</div></div>'+
     campos+
     '<div class="frow"><div class="lab"><label>Texto extra</label><span class="hint">use variáveis: {streamer} · {handle} · {date}</span></div>'+
-      '<input class="inp" type="text" data-tpl="extra.text" value="'+String(extraTxt).replace(/"/g,'&quot;')+'"></div>'+
+      '<input class="inp" type="text" data-tpl="extra.text" value="'+esc(extraTxt)+'"></div>'+
     '<div class="frow"><div class="lab"><label>Mostrar texto extra</label><span class="hint">linha livre acima do @</span></div>'+
       '<label class="sw"><input type="checkbox" data-tpl="extra.enabled" '+(extraOn?'checked':'')+'><span></span></label></div>'+
 
@@ -310,8 +312,8 @@ function templateHtml(){
       '<div class="frow"><div class="lab"><label>Imagem sobreposta</label><span class="hint">PNG com transparência; fica por cima do vídeo</span></div>'+
         '<label class="btn" style="cursor:pointer">enviar arte<input type="file" accept="image/*" hidden data-upload="art"></label></div>'+
       '<div class="frow"><div class="lab"><label>Opacidade</label></div>'+
-        '<input class="inp" type="number" step="0.05" min="0" max="1" data-tpl="art.opacity" value="'+art.opacity+'"></div>'+
-      '<div class="frow"><div class="lab"><label>Arte atual</label></div><div class="hint" id="artname">'+(art.image? String(art.image).split('/').pop():'nenhuma')+'</div></div>'+
+        '<input class="inp" type="number" step="0.05" min="0" max="1" data-tpl="art.opacity" value="'+esc(art.opacity)+'"></div>'+
+      '<div class="frow"><div class="lab"><label>Arte atual</label></div><div class="hint" id="artname">'+esc(art.image? String(art.image).split('/').pop():'nenhuma')+'</div></div>'+
     '</div>'+
   '</div></section>';
 }
@@ -412,7 +414,9 @@ function markDirty(){ dirty=true; const st=document.getElementById('status'); st
 let tmr=null;
 function schedulePreview(){clearTimeout(tmr);tmr=setTimeout(refreshPreview,450);}
 
+let previewRequest=0;
 async function refreshPreview(){
+  const request=++previewRequest;
   const img=document.getElementById('preview'), ph=document.getElementById('ph');
   const body={
     template:tplName,
@@ -424,11 +428,15 @@ async function refreshPreview(){
   };
   try{
     const r=await fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(request!==previewRequest) return;
     if(!r.ok){ph.textContent='Preview indisponível';ph.style.display='block';return;}
-    img.src=URL.createObjectURL(await r.blob());
+    const blob=await r.blob();
+    if(request!==previewRequest) return;
+    if(img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+    img.src=URL.createObjectURL(blob);
     ph.style.display='none';
     img.onload=()=>renderHandles();
-  }catch(e){ ph.textContent='Preview falhou'; ph.style.display='block'; }
+  }catch(e){ if(request===previewRequest){ph.textContent='Preview falhou'; ph.style.display='block';} }
 }
 
 const DRAGGABLE=[['hook','Gancho'],['handle','@ do canal'],['cta','CTA'],['extra','Texto extra']];
@@ -555,15 +563,15 @@ function endDrag(ev){
 
 async function load(){
   await loadAssets();
-  S=await (await fetch('/api/config')).json();
+  S=await (await fetch('/api/config?editable=1')).json();
   streams=(await (await fetch('/api/state')).json()).streams||[];
   const tpls=Object.keys(S.templates||{default:{}});
   const sel=document.getElementById('tpl');
-  sel.innerHTML=tpls.map(t=>'<option>'+t+'</option>').join('');
+  sel.innerHTML=options(tpls);
   sel.value=tpls.includes(tplName)?tplName:tpls[0];
   tplName=sel.value;
   sel.onchange=()=>{tplName=sel.value;loadTemplate();};
-  document.getElementById('assign').innerHTML=streams.map(s=>'<option>'+s.slug+'</option>').join('');
+  document.getElementById('assign').innerHTML=options(streams.map(s=>s.slug));
   buildSchema();
   loadTemplate();
   dirty=false; const st=document.getElementById('status'); st.textContent='Tudo salvo'; st.className='st';

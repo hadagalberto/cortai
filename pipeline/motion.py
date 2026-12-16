@@ -68,8 +68,8 @@ def focus_x(
         except Exception:
             return 0.5
 
-        pixels = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in frames]
-        pixels = [p for p in pixels if p is not None]
+        decoded = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in frames]
+        pixels = [p for p in decoded if p is not None]
         if len(pixels) < 2:
             return 0.5
 

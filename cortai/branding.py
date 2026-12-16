@@ -7,7 +7,7 @@ from typing import Any
 
 from pipeline.util import ROOT
 
-DEFAULT_ART_POS = {"x": 540, "y": 960, "w": 1080, "anchor": "center"}
+DEFAULT_ART_POS: dict[str, Any] = {"x": 540, "y": 960, "w": 1080, "anchor": "center"}
 
 
 def _esc_path(path: str | Path) -> str:
